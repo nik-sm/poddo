@@ -1,0 +1,10 @@
+# Project-local default resources for `poddo cluster submit`.
+# CLI flags and `--spec task.json` override these values.
+
+default_cpus = 8
+default_ram_gb = 32
+default_gpus = 1
+default_disk_gb = 20
+default_wall_sec = 7200
+default_idle_sec = 900
+max_return_mb = 512

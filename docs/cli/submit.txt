@@ -1,0 +1,9 @@
+Examples:
+  poddo cluster submit --cmd 'echo ok' --dry-run --json
+  poddo cluster submit --name smoke --cpus 2 --ram-gb 4 --cmd 'echo ok > ./output/out.txt' --wait
+  poddo cluster submit --name my-task --cpus 16 --ram-gb 64 ./run.sh
+  poddo cluster submit --spec ./task.json --input ./config.json ./run.sh --dry-run
+
+Pass exactly one SCRIPT or --cmd. Use --quiet for just the new task ID.
+Use --json for the submission, --dry-run preview, or final result with --wait.
+Run `poddo cluster spec` for task.json fields, inputs, outputs and exit codes.

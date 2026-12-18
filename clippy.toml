@@ -1,0 +1,12 @@
+disallowed-macros = [
+    { path = "serde_json::json", reason = "expands to `to_value(..).unwrap()`, hiding a panic from `unwrap_used`" },
+]
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "poisons after a panic, so every lock needs an error path", replacement = "parking_lot::Mutex" },
+    { path = "std::sync::RwLock", reason = "poisons after a panic, so every lock needs an error path", replacement = "parking_lot::RwLock" },
+    { path = "std::sync::Condvar", reason = "pairs only with the poisoning std Mutex", replacement = "parking_lot::Condvar" },
+]
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

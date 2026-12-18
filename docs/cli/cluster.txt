@@ -1,0 +1,12 @@
+Scope: Run inside `poddo --cluster` or directly on the host to inspect nodes and dispatch/monitor jobs.
+Mailbox lookup: --mailbox > PODDO_MAILBOX > /mailbox (in sandbox) > ~/.config/poddo/worker_config.toml
+
+Examples:
+  poddo cluster nodes --json
+  poddo cluster submit --name my-task --cpus 8 --ram-gb 32 ./run.sh --wait
+  poddo cluster wait <TASK_ID> --timeout 300 --json
+  poddo cluster watch
+  poddo cluster logs -f <TASK_ID>
+  poddo cluster cancel <TASK_ID>
+
+Run `poddo cluster spec` for the full task convention, injected env vars, and task.json schema.

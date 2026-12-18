@@ -1,0 +1,2 @@
+# pi keeps its settings and model list in ~/.pi; a volume makes them persist.
+pi:/home/dev/.pi

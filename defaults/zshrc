@@ -1,0 +1,80 @@
+# poddo defaults for interactive zsh. /etc/zsh/zshrc sources this file before ~/.zshrc,
+# so a .zshrc in ~/.config/poddo/dotfiles/ adds to these settings or overrides them.
+#
+# Claude Code copies the aliases and functions of an interactive shell into the shell its
+# agent runs commands in, so no alias here changes a command that agents use (cp, mv, grep,
+# cat, ls, ...).
+
+# The cyan [poddo] prefix marks a shell in the sandbox. A hook adds it before each prompt,
+# so it stays when a ~/.zshrc sets a prompt of its own.
+_poddo_prompt() {
+  local prefix='%F{cyan}[poddo]%f '
+  [[ $PS1 == "$prefix"* ]] || PS1="${prefix}${PS1}"
+}
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd _poddo_prompt
+
+# History: kept practically without limit. Projects save it on the host (poddo sets HISTFILE).
+HISTSIZE=1000000
+SAVEHIST=10000000
+setopt incappendhistory     # write each command at once, not when the shell exits
+setopt extendedhistory      # record start time and duration of each command
+setopt hist_ignore_space hist_ignore_dups hist_reduce_blanks
+alias history="history -i 0"
+
+setopt interactive_comments
+unsetopt beep
+
+PROMPT='%(?..%F{red}%? )%F{blue}%1~%f%b %F{yellow}%#%f '   # the exit status, in red, only after a failure
+
+# Completion: case-insensitive, with a menu to cycle through matches.
+autoload -U compinit && compinit
+zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
+zstyle ':completion:*' menu select
+zstyle ':completion:*' list-colors ${(s.:.)LS_COLORS}
+autoload -Uz bashcompinit && bashcompinit
+
+autoload -U select-word-style
+select-word-style bash
+
+# nano, unless EDITOR or VISUAL is set, e.g. EDITOR=nvim in ~/.config/poddo/env.
+export EDITOR="${EDITOR:-${VISUAL:-nano}}"
+export VISUAL="${VISUAL:-$EDITOR}"
+
+source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+
+bindkey -e
+bindkey '^U' backward-kill-line
+bindkey '\e[3~' delete-char
+
+unalias run-help 2>/dev/null
+autoload -Uz run-help
+
+# fzf: Ctrl-R history, Ctrl-T files, Alt-C folders, with previews. After `bindkey -e`; its key
+# bindings need the line editor, which a shell without a terminal cannot turn on.
+if [[ -t 0 ]]; then source <(fzf --zsh); fi
+export FZF_DEFAULT_COMMAND='fd --type f'
+FZF_CTRL_T_COMMAND='fd --type f --hidden --no-ignore --exclude .git'
+show_file_or_dir_preview="if [ -d {} ]; then eza --tree --color=always {} | head -200; else bat -n --color=always --line-range :500 {}; fi"
+export FZF_CTRL_T_OPTS="--preview '$show_file_or_dir_preview'"
+export FZF_ALT_C_OPTS="--preview 'eza --tree --color=always {} | head -200'"
+
+# git
+alias g="git"
+alias gs="git status"
+alias gfs="git fetch && git status"
+alias ga="git add"
+alias gc="git commit -v"
+alias gd="git diff"
+alias gdc="git diff --cached"
+alias gb="git branch -avv"
+
+# listing and navigation
+alias ll='eza --group-directories-first --show-symlinks --long --no-user'
+lt() {  # [DIR [DEPTH]]: tree with details
+  eza --group-directories-first --show-symlinks --long --no-user --tree ${1:+"$1"} ${2:+--level=$2}
+}
+alias ..='cd ..'
+alias ...='cd ../..'
+alias ....='cd ../../..'

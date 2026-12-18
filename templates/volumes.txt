@@ -1,0 +1,6 @@
+# Podman volumes that keep a folder of this project's sandbox across restarts, such as caches.
+# They apply when the sandbox starts; for a running one, use `poddo stop` first.
+#
+# Format: NAME:/path/in/the/sandbox, one per line. The volume is named poddo-<project>-NAME.
+#
+# cargo:/home/dev/.cargo

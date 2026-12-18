@@ -1,0 +1,3 @@
+# Image storage for Podman inside the sandbox. Overlay storage needs a volume: it does not
+# work on the sandbox's own overlay filesystem.
+containers:/home/dev/.local/share/containers

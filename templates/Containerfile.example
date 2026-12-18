@@ -1,0 +1,11 @@
+# Rename to Containerfile. Poddo builds it on the next start, or run poddo build now.
+# Image builds have direct network access. Review this directory before launching.
+ARG BASE=localhost/poddo-base
+FROM $BASE
+
+# Install system packages as root, then switch back to the sandbox's user:
+# USER root
+# RUN apt-get update \
+#     && apt-get install -y --no-install-recommends postgresql-client \
+#     && rm -rf /var/lib/apt/lists/*
+# USER dev

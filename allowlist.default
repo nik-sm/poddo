@@ -1,0 +1,17 @@
+# A project allowlist replaces the global one. Edits apply on the next poddo entry.
+#
+#   example.com       exactly example.com
+#   .example.com      example.com and all its subdomains
+#   192.168.1.10:4000 exactly that host and port, also on the LAN or this machine
+#
+# One entry per line; `#` starts a comment.
+
+# Claude Code
+api.anthropic.com      # model API
+platform.claude.com    # subscription login (OAuth token exchange)
+claude.ai              # login
+
+# Codex
+api.openai.com         # model API
+auth.openai.com        # sign-in with a ChatGPT account
+.chatgpt.com           # ChatGPT-account model traffic

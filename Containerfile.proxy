@@ -1,0 +1,21 @@
+# Egress proxy: Debian's packaged squid, nothing else.
+FROM docker.io/library/debian:trixie-slim
+
+# Nested rootless builds may lack Debian's nogroup (65534). Keep apt downloads unprivileged.
+RUN groupadd --system apt-download && usermod -g apt-download _apt
+
+# Packages come over HTTPS, for hosts that allow nothing else. apt checks the signature of every
+# package list and the hash of every package against it, so the certificate bundle can be fetched
+# before HTTPS certificates can be checked; every later download checks them too.
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources \
+ && apt-get -o Acquire::https::Verify-Peer=false update \
+ && apt-get -o Acquire::https::Verify-Peer=false install -y --no-install-recommends ca-certificates \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends squid \
+ && rm -rf /var/lib/apt/lists/*
+
+# squid.conf and the allowlists are bind-mounted read-only at run time.
+# Runs as Debian's unprivileged "proxy" user (uid 13); no capabilities needed.
+USER proxy
+EXPOSE 3128
+ENTRYPOINT ["/usr/sbin/squid", "-N", "-f", "/etc/squid/squid.conf"]

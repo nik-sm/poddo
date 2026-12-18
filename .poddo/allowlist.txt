@@ -1,0 +1,24 @@
+# Development only. This file replaces the global list for this checkout.
+# Claude Code and Codex
+api.anthropic.com
+platform.claude.com
+claude.ai
+api.openai.com
+auth.openai.com
+.chatgpt.com
+
+# Rust toolchains and the Cargo sparse registry
+sh.rustup.rs
+static.rust-lang.org
+index.crates.io
+static.crates.io
+
+# Nested builds of the Debian base and proxy images
+auth.docker.io
+registry-1.docker.io
+production.cloudflare.docker.com
+docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com
+deb.debian.org
+downloads.claude.ai
+releases.openai.com
+production.cloudfront.docker.com

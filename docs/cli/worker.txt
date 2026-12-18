@@ -1,0 +1,8 @@
+Scope: Run on the host to verify prerequisites and manage this machine's sandboxed worker container.
+
+Examples:
+  poddo worker doctor --mailbox /mnt/cluster/mailbox --scratch /scratch/poddo-scratch
+  poddo worker register --mailbox /mnt/cluster/mailbox --scratch /scratch/poddo-scratch --gpus auto --save
+  poddo worker unregister
+
+Docs: docs/cluster-setup.md | docs/cluster-walkthrough.md

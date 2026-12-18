@@ -1,0 +1,13 @@
+ARG BASE=localhost/poddo-base
+FROM $BASE
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends podman crun uidmap \
+    && rm -rf /var/lib/apt/lists/* \
+    && sed -i '/^dev:/d' /etc/subuid /etc/subgid
+# A single-UID rootless store avoids setuid mapping helpers and /dev/fuse.
+RUN printf '%s\n' '[storage]' 'driver="vfs"' '[storage.options.vfs]' \
+    'ignore_chown_errors="true"' > /etc/containers/storage.conf \
+    && printf '%s\n' '[engine]' 'cgroup_manager="cgroupfs"' 'events_logger="file"' \
+    '[containers]' 'cgroups="disabled"' 'netns="host"' > /etc/containers/containers.conf
+ENV BUILDAH_ISOLATION=chroot
+USER dev

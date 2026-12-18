@@ -1,0 +1,3 @@
+192.168.1.10:4000          # LiteLLM server on the LAN (set as baseUrl in ~/.pi/agent/models.json)
+registry.npmjs.org         # pi plugins
+.pi.dev                    # pi docs
