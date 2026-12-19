@@ -133,28 +133,30 @@ pub struct SandboxLaunchArgs {
 }
 
 pub struct SessionLock {
-    path: PathBuf,
+    _file: fs::File,
 }
 
 impl SessionLock {
     pub fn acquire(names: &SessionNames) -> Result<Self> {
+        Self::acquire_worker(names, false)
+    }
+
+    pub fn acquire_worker(names: &SessionNames, force: bool) -> Result<Self> {
         let dir = names.session_dir.parent().unwrap_or(names.session_dir.as_path());
         fs::create_dir_all(dir)?;
         let path = dir.join(format!("{}.lock", names.id));
-        fs::create_dir(&path).map_err(|_| {
-            anyhow::anyhow!(
-                "another poddo is starting or stopping {}; if none is, remove {}",
-                names.agent,
-                path.display()
-            )
+        if path.is_dir() {
+            if !force {
+                bail!("legacy lock directory {}; remove it if no operation is active", path.display());
+            }
+            fs::remove_dir(&path)?;
+        }
+        // Keep the inode in place so concurrent opens always lock the same file.
+        let file = fs::File::options().create(true).truncate(false).write(true).open(path)?;
+        file.try_lock().map_err(|err| {
+            anyhow::anyhow!("cannot lock {} (another poddo may be starting or stopping it): {err}", names.agent)
         })?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for SessionLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.path);
+        Ok(Self { _file: file })
     }
 }
 
@@ -182,6 +184,35 @@ fn recipe_cksum(recipe_dir: &Path) -> Result<String> {
     Ok(format!("{:08x}", crc32fast::hash(&fs::read(recipe_dir.join("Containerfile"))?)))
 }
 
+fn project_id(recipe: &Path) -> Result<String> {
+    let path = recipe.join("project-id");
+    let id = if path.try_exists()? {
+        fs::read_to_string(path)?.trim().to_owned()
+    } else {
+        recipe.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned()
+    };
+    if id.is_empty() || id.lines().count() != 1 {
+        bail!("invalid project ID in {}", recipe.display());
+    }
+    Ok(id)
+}
+
+fn check_project(runner: &dyn Podman, tag: &str, recipe: &Path) -> Result<()> {
+    let expected = project_id(recipe)?;
+    let actual = runner.inspect("image", r#"{{index .Labels "poddo.project"}}"#, tag);
+    // Older path-derived tags predate project labels.
+    if actual.as_deref() == Some(&expected)
+        || (actual.is_none()
+            && !recipe.join("name").exists()
+            && !recipe.join("project-id").exists()
+            && tag
+                == format!("localhost/poddo-local-{}", crate::config::folder_name(recipe.parent().unwrap_or(recipe))))
+    {
+        return Ok(());
+    }
+    bail!("refusing image {tag}: poddo.project is {:?}, expected {expected}", actual.as_deref().unwrap_or("<missing>"))
+}
+
 fn recipe_changed(runner: &dyn Podman, settings: &ResolvedSettings) -> bool {
     let Some(ref recipe_dir) = settings.recipe_dir else {
         return false;
@@ -207,12 +238,23 @@ fn build_image(runner: &dyn Podman, tag: &str, ctx_dir: &Path, file: &str, extra
 fn build_project_image(runner: &dyn Podman, tag: &str, recipe_dir: &Path) -> Result<()> {
     let sum = recipe_cksum(recipe_dir)?;
     let label = format!("poddo.recipe={sum}");
+    let project = format!("poddo.project={}", project_id(recipe_dir)?);
     let base_arg = format!("BASE={BASE_IMAGE}");
-    build_image(runner, tag, recipe_dir, "Containerfile", &["--label", &label, "--build-arg", &base_arg])
+    build_image(
+        runner,
+        tag,
+        recipe_dir,
+        "Containerfile",
+        &["--label", &label, "--label", &project, "--build-arg", &base_arg],
+    )
 }
 
 pub fn prepare_images(runner: &dyn Podman, paths: &AppPaths, settings: &ResolvedSettings) -> Result<()> {
-    let need_img = !runner.exists("image", &settings.image) || recipe_changed(runner, settings);
+    let exists = runner.exists("image", &settings.image);
+    if exists && let Some(recipe) = &settings.recipe_dir {
+        check_project(runner, &settings.image, recipe)?;
+    }
+    let need_img = !exists || recipe_changed(runner, settings);
     let need_proxy = settings.uses_proxy && !runner.exists("image", PROXY_IMAGE);
     if !need_img && !need_proxy {
         return Ok(());
@@ -1048,6 +1090,11 @@ pub fn build_all_images(runner: &dyn Podman, paths: &AppPaths, cwd: &Path) -> Re
     let loc = WorkspaceLocation::locate(cwd);
     let settings = resolve_settings(paths, &loc, false, &[], &[])?;
     let assets_dir = materialize(&paths.state_dir)?;
+    if let Some(recipe) = &settings.recipe_dir
+        && runner.exists("image", &settings.image)
+    {
+        check_project(runner, &settings.image, recipe)?;
+    }
     let bust_arg = format!("AGENTS_BUST={}", Timestamp::now().as_second());
     build_image(runner, PROXY_IMAGE, &assets_dir, "Containerfile.proxy", &["--pull=newer"])?;
     build_image(runner, BASE_IMAGE, &assets_dir, "Containerfile", &["--pull=newer", "--build-arg", &bust_arg])?;
@@ -1124,4 +1171,66 @@ pub fn print_uninstall(runner: &dyn Podman, paths: &AppPaths) {
     println!(
         "\n[note] Per-project .poddo/ folders in your repositories and shared cluster mailbox directories are left untouched."
     );
+}
+
+pub fn transfer_images(app: App<'_>, cmd: crate::cli::ImageCommand) -> Result<()> {
+    use crate::cli::ImageCommand;
+    let App { runner, paths, cwd, .. } = app;
+    runner.check_available()?;
+    paths.setup()?;
+    let settings = resolve_settings(paths, &WorkspaceLocation::locate(cwd), false, &[], &[])?;
+    let recipe = settings.recipe_dir.as_deref();
+    let tag = settings.image.as_str();
+    match cmd {
+        ImageCommand::Export { file } => {
+            if !runner.exists("image", BASE_IMAGE) {
+                build_image(runner, BASE_IMAGE, &materialize(&paths.state_dir)?, "Containerfile", &[])?;
+            }
+            // Upgrade pre-label project images before sending them to another host.
+            if let Some(dir) = recipe
+                && runner.exists("image", tag)
+                && runner.inspect("image", r#"{{index .Labels "poddo.project"}}"#, tag).is_none()
+            {
+                check_project(runner, tag, dir)?;
+                build_project_image(runner, tag, dir)?;
+            }
+            prepare_images(runner, paths, &settings)?;
+            let mut args = ArgList::new();
+            args.extend_str(["save", "-m"]).kv("-o", file.display()).extend_str([BASE_IMAGE, PROXY_IMAGE]);
+            // Load must never overwrite the destination project tag before we check the labels.
+            let transport = format!("localhost/poddo-transfer-{:032x}", fastrand::u128(..));
+            if recipe.is_some() {
+                runner.checked(&["tag", tag, &transport], "cannot tag project for export")?;
+                args.push(&transport);
+            }
+            let saved = runner.checked(&args.refs(), "cannot save images");
+            if recipe.is_some() {
+                runner.checked(&["untag", tag, &transport], "cannot remove export tag")?;
+            }
+            saved?;
+        }
+        ImageCommand::Import { file } => {
+            if let Some(dir) = recipe
+                && runner.exists("image", tag)
+            {
+                check_project(runner, tag, dir)?;
+            }
+            let loaded = runner.checked(&["load", "-i", &file.to_string_lossy()], "cannot load images")?;
+            if let Some(dir) = recipe {
+                let source = loaded
+                    .stdout
+                    .split_whitespace()
+                    .find(|s| s.starts_with("localhost/poddo-transfer-"))
+                    .ok_or_else(|| anyhow::anyhow!("no project image found in archive"))?;
+                check_project(runner, source, dir)?;
+                let sum = recipe_cksum(dir)?;
+                if runner.inspect("image", r#"{{index .Labels "poddo.recipe"}}"#, source).as_deref() != Some(&sum) {
+                    bail!("archive recipe does not match {}", dir.display());
+                }
+                runner.checked(&["tag", source, tag], "cannot tag imported project")?;
+                runner.checked(&["untag", tag, source], "cannot remove import tag")?;
+            }
+        }
+    }
+    Ok(())
 }

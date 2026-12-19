@@ -624,3 +624,21 @@ fn wait_any_wait_timeout_and_nested_cleaner_invocation() {
     assert!(calls.iter().any(|c| c.contains(&format!("label=poddo.task={id_slow}"))));
     assert!(calls.iter().any(|c| c.contains("rm -f nested-cid-1")));
 }
+
+#[test]
+fn wait_retries_invisible_task_and_distinguishes_visibility_from_timeout() {
+    let (_tmp, mb, _worker) = start_single_worker();
+    let ids = ["late-task".to_owned()];
+    let opts = WaitOptions { visibility_timeout: Some(Duration::from_millis(40)), ..fast_wait_opts(2) };
+    assert_eq!(cluster_wait(&mb, &ids, opts).unwrap(), 3);
+    assert_eq!(wait_one(&mb, "late-task", 0), 124);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(80));
+            let mut spec = simple_spec("late", 1, 1);
+            spec.task_id = "late-task".into();
+            submit(&mb, &spec, "echo ready");
+        });
+        assert_eq!(wait_one(&mb, "late-task", 5), 0);
+    });
+}

@@ -86,6 +86,9 @@ pub struct SubmitArgs {
     /// Block until the task finishes (exit 0 ok, 1 failed/timeout, 2 worker dead/canceled, 124 wait timeout)
     #[arg(long, help_heading = "Execution & Output")]
     pub wait: bool,
+    /// Stop waiting after SEC seconds without canceling the task
+    #[arg(long, requires = "wait", value_name = "SEC")]
+    pub timeout: Option<u64>,
     /// Print only the task ID
     #[arg(short = 'q', long, conflicts_with_all = ["wait", "json", "dry_run"], help_heading = "Execution & Output")]
     pub quiet: bool,
@@ -98,6 +101,7 @@ pub struct SubmitArgs {
 pub struct WaitOptions {
     pub any: bool,
     pub timeout_sec: Option<u64>,
+    pub visibility_timeout: Option<Duration>,
     pub poll_interval: Duration,
     pub dead_after: Duration,
     pub starting_stuck_after: Duration,
@@ -109,6 +113,7 @@ impl Default for WaitOptions {
         Self {
             any: false,
             timeout_sec: None,
+            visibility_timeout: Some(Duration::from_secs(60)),
             poll_interval: Duration::from_secs(1),
             dead_after: Duration::from_secs(DEFAULT_DEAD_SEC),
             starting_stuck_after: Duration::from_secs(30),
@@ -324,7 +329,12 @@ pub fn cluster_submit(mailbox: &Mailbox, cwd: &Path, args: SubmitArgs) -> Result
         return cluster_wait(
             mailbox,
             std::slice::from_ref(&task_id),
-            WaitOptions { json: args.json, ..WaitOptions::default() },
+            WaitOptions {
+                json: args.json,
+                timeout_sec: args.timeout,
+                visibility_timeout: None,
+                ..WaitOptions::default()
+            },
         );
     }
 
@@ -509,8 +519,29 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
 struct WaitErrorOut<'a> {
     error: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     dead: Option<&'a [(String, String)]>,
     finished: &'a BTreeMap<String, TaskResult>,
+}
+
+struct VisibilityRetry {
+    since: Instant,
+    delay: Duration,
+    next: Instant,
+}
+
+impl VisibilityRetry {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { since: now, delay: Duration::from_millis(500), next: now }
+    }
+
+    fn schedule(&mut self, timeout: Option<Duration>) {
+        let remaining = timeout.map_or(Duration::MAX, |limit| limit.saturating_sub(self.since.elapsed()));
+        self.next = Instant::now() + self.delay.min(remaining);
+        self.delay = (self.delay * 2).min(Duration::from_secs(4));
+    }
 }
 
 #[derive(Default)]
@@ -520,6 +551,7 @@ struct WaitTracker {
     finished: BTreeMap<String, TaskResult>,
     last_state: BTreeMap<String, String>,
     node_seq_watch: BTreeMap<String, (u64, Instant)>,
+    missing: BTreeMap<String, VisibilityRetry>,
     starting_since: BTreeMap<String, Instant>,
     dead_errors: Vec<(String, String)>,
 }
@@ -535,10 +567,14 @@ impl WaitTracker {
                 let style = stderr_state_style(state);
                 eprintln!("{id}  {style}{state}{style:#}  node={}  wall={}", res.node, format_duration(res.wall_sec));
             }
+            self.missing.remove(id);
             self.finished.insert(id.into(), res);
             return Ok(());
         }
-        if mailbox.queued_task_dir(id).is_dir() {
+        if mailbox.queued_task_dir(id).join("task.json").try_exists()?
+            || mailbox.root().join("queue").join(format!("{id}.json")).try_exists()?
+        {
+            self.missing.remove(id);
             if self.is_tty && self.last_state.get(id).map(String::as_str) != Some("queued") {
                 let style = stderr_state_style("queued");
                 eprintln!("{id}  {style}queued{style:#}");
@@ -546,10 +582,13 @@ impl WaitTracker {
             }
             return Ok(());
         }
-        if !mailbox.task_dir(id).is_dir() {
-            bail!("task `{id}` not found in queue or tasks");
+        let status = mailbox.read_task_status(id)?;
+        if status.is_none() && !mailbox.task_dir(id).try_exists()? {
+            self.missing.entry(id.into()).or_insert_with(VisibilityRetry::new).schedule(opts.visibility_timeout);
+            return Ok(());
         }
-        let Some(st) = mailbox.read_task_status(id)? else {
+        self.missing.remove(id);
+        let Some(st) = status else {
             let first = *self.starting_since.entry(id.into()).or_insert_with(Instant::now);
             if first.elapsed() >= opts.starting_stuck_after {
                 self.dead_errors.push((
@@ -574,6 +613,7 @@ impl WaitTracker {
         };
         if ns.state != "online" {
             if let Some(res) = mailbox.read_task_result(id)? {
+                self.missing.remove(id);
                 self.finished.insert(id.into(), res);
             } else {
                 self.dead_errors.push((id.into(), format!("worker `{}` is offline while task was running", st.node)));
@@ -657,12 +697,15 @@ pub fn cluster_wait(mailbox: &Mailbox, task_ids: &[String], opts: WaitOptions) -
 
     loop {
         for id in &task_ids {
-            tracker.poll_task(mailbox, &opts, id)?;
+            if tracker.missing.get(*id).is_none_or(|retry| Instant::now() >= retry.next) {
+                tracker.poll_task(mailbox, &opts, id)?;
+            }
         }
         if !tracker.dead_errors.is_empty() {
             if opts.json {
                 print_json(&WaitErrorOut {
                     error: "worker_dead",
+                    task_id: None,
                     dead: Some(&tracker.dead_errors),
                     finished: &tracker.finished,
                 })?;
@@ -681,13 +724,44 @@ pub fn cluster_wait(mailbox: &Mailbox, task_ids: &[String], opts: WaitOptions) -
             && start.elapsed() >= Duration::from_secs(limit)
         {
             if opts.json {
-                print_json(&WaitErrorOut { error: "wait_timeout", dead: None, finished: &tracker.finished })?;
+                print_json(&WaitErrorOut {
+                    error: "wait_timeout",
+                    task_id: None,
+                    dead: None,
+                    finished: &tracker.finished,
+                })?;
             } else {
                 eprintln!("wait timed out after {limit}s ({}/{} finished)", tracker.finished.len(), task_ids.len());
             }
             return Ok(124);
         }
-        std::thread::sleep(opts.poll_interval);
+        let mut sleep = if tracker.finished.len() + tracker.missing.len() == task_ids.len() {
+            Duration::MAX
+        } else {
+            opts.poll_interval
+        };
+        for (id, retry) in &tracker.missing {
+            if let Some(limit) = opts.visibility_timeout
+                && retry.since.elapsed() >= limit
+            {
+                if opts.json {
+                    print_json(&WaitErrorOut {
+                        error: "task_not_visible",
+                        task_id: Some(id),
+                        dead: None,
+                        finished: &tracker.finished,
+                    })?;
+                } else {
+                    eprintln!("task `{id}` still not visible in queue or tasks after {}s", limit.as_secs());
+                }
+                return Ok(3);
+            }
+            sleep = sleep.min(retry.next.saturating_duration_since(Instant::now()));
+        }
+        if let Some(limit) = opts.timeout_sec {
+            sleep = sleep.min(Duration::from_secs(limit).saturating_sub(start.elapsed()));
+        }
+        std::thread::sleep(sleep);
     }
 
     let results: Vec<&TaskResult> = tracker.finished.values().collect();

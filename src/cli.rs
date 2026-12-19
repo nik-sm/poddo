@@ -31,6 +31,14 @@ use crate::{
     },
 };
 
+#[derive(Debug, Subcommand)]
+pub enum ImageCommand {
+    /// Save base, proxy and current project images to a multi-image archive
+    Export { file: PathBuf },
+    /// Load a Poddo archive and tag the project image for this checkout
+    Import { file: PathBuf },
+}
+
 const CLI_STYLES: Styles = Styles::styled()
     .header(AnsiColor::Yellow.on_default().effects(Effects::BOLD))
     .usage(AnsiColor::Yellow.on_default().effects(Effects::BOLD))
@@ -85,6 +93,11 @@ pub enum TopCommand {
     },
     /// Rebuild base, proxy, and project container images
     Build,
+    /// Transfer local images between online and offline hosts
+    Images {
+        #[command(subcommand)]
+        cmd: ImageCommand,
+    },
     /// Print cleanup commands for containers, networks, images, volumes, and settings
     Uninstall,
     /// Run on the host to verify prerequisites and manage this machine's worker container
@@ -121,6 +134,9 @@ pub enum WorkerSubcommand {
     Register(Box<RegisterArgs>),
     /// Stop and remove this machine's worker container and mark it offline (leaves config untouched)
     Unregister {
+        /// Remove a stale legacy lock directory before locking
+        #[arg(long)]
+        force: bool,
         /// Worker node name to unregister (default: config or hostname)
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
@@ -181,7 +197,7 @@ pub enum ClusterSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Block until one or more tasks finish (exit 0 ok, 1 failed, 2 worker dead/canceled, 124 timeout)
+    /// Block until one or more tasks finish (exit 0 ok, 1 failed, 2 worker dead/canceled, 3 not visible, 124 timeout)
     Wait {
         /// One or more task IDs to wait for
         #[arg(required = true)]
@@ -302,6 +318,7 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
         Some(TopCommand::Ls { json }) => list_sandboxes(r, json)?,
         Some(TopCommand::Init) => run_init(&paths()?, env, cwd)?,
         Some(TopCommand::Describe { json }) => describe_sandbox(app(&paths()?), json)?,
+        Some(TopCommand::Images { cmd }) => crate::sandbox::transfer_images(app(&paths()?), cmd)?,
         Some(TopCommand::Build) => build_all_images(r, &paths()?, cwd)?,
         Some(TopCommand::Uninstall) => print_uninstall(r, &paths()?),
         Some(TopCommand::Worker { config, cmd }) => {
@@ -314,8 +331,8 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
             match cmd {
                 WorkerSubcommand::Doctor { args, json } => return run_worker_doctor(app, config, args, json),
                 WorkerSubcommand::Register(args) => register_worker(app, config, *args)?,
-                WorkerSubcommand::Unregister { name, mailbox } => {
-                    unregister_worker(app, config, name.as_deref(), mailbox.as_deref())?
+                WorkerSubcommand::Unregister { name, mailbox, force } => {
+                    unregister_worker(app, config, name.as_deref(), mailbox.as_deref(), force)?
                 }
                 WorkerSubcommand::Logs { name, follow, tail } => {
                     return worker_logs(app, config, name.as_deref(), follow, tail);

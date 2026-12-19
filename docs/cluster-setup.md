@@ -69,6 +69,7 @@ Priority is always:
 - **Host-only worker config (`~/.config/poddo/worker_config.toml`, or pass `--config FILE` explicitly):**
   ```toml
   name = "node01"
+  project = "/srv/my-project"  # optional directory containing .poddo/
   mailbox = "/mnt/cluster/mailbox"
   shared_data = "/mnt/cluster/data"
   scratch = "/scratch/poddo-scratch"
@@ -96,17 +97,17 @@ Priority is always:
 
 ## 4. Registering Worker Nodes
 
-Run inside your project directory (e.g. `~/src/my-project`) so the worker uses the project's `.poddo/Containerfile`, `allowlist.txt`, `env.txt`, and `volumes.txt`:
+Use `--project DIR` on doctor and register to override the saved project. With neither setting, Poddo looks for `.poddo/` above the current directory. Review its Containerfile, allowlist, environment and volumes first. Doctor reports missing bind sources by line in the host's `podman-options.txt`.
 
 ```sh
 # 1. Verify host prerequisites (Podman, linger, SELinux, mailbox rename, scratch, GPUs)
-poddo worker doctor \
+poddo worker doctor --project /srv/my-project \
   --mailbox /mnt/cluster/mailbox \
   --shared-data /mnt/cluster/data \
   --scratch /scratch/poddo-scratch
 
 # 2. Register and start the worker container (persists ~/.config/poddo/worker_config.toml with --save)
-poddo worker register \
+poddo worker register --project /srv/my-project \
   --name node01 \
   --mailbox /mnt/cluster/mailbox \
   --shared-data /mnt/cluster/data \
@@ -136,6 +137,16 @@ poddo worker logs -f        # stream worker daemon logs
 poddo worker shell          # open shell inside worker container
 poddo worker unregister     # stop/remove worker container and mark node offline in mailbox (leaves worker_config.toml untouched)
 ```
+
+If an interrupted older release left an empty lock directory, confirm registration has stopped and use `poddo worker unregister --force --name node01`. This removes the worker and marks it offline. Current file locks release when the process exits.
+
+### Offline workers
+
+Follow the [image transfer example](../examples/README.md#offline-image-transfer) before registration. Export and import discover the current checkout independently of the worker configuration. Copy the project files separately and keep the project ID and Containerfile consistent across hosts.
+
+### Waiting on shared mailboxes
+
+The same lookup retries apply to SSHFS, NFS, SMB and local directories. A missing ID is checked again after 0.5, 1, 2 and then 4 seconds at a time. Standalone `wait` exits with code 3 and JSON error `task_not_visible` after 60 seconds of continuous absence. `submit --wait` knows the submission succeeded and has no visibility cutoff. Both accept `--timeout SEC` to stop waiting with code 124 while leaving the task in place. Permission failures and disconnected mounts can still produce I/O errors. Check the mailbox before resubmitting.
 
 ## 5. Interactive Orchestrator Session (`head01`)
 
@@ -199,13 +210,13 @@ First copy the static Linux `poddo` binary to `~/.local/bin/poddo` on both `head
 cd ~/src/my-project
 
 # Check prerequisites and resolve any FAIL lines using the printed `fix:` commands
-poddo worker doctor \
+poddo worker doctor --project "$PWD" \
   --mailbox /mnt/cluster/mailbox \
   --shared-data /mnt/cluster/data \
   --scratch /scratch/poddo-scratch
 
 # Register worker container and save ~/.config/poddo/worker_config.toml
-poddo worker register \
+poddo worker register --project "$PWD" \
   --name node01 \
   --mailbox /mnt/cluster/mailbox \
   --shared-data /mnt/cluster/data \

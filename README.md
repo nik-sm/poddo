@@ -73,6 +73,37 @@ Poddo colors interactive output. Set `NO_COLOR=1` for plain text. Redirected out
 
 Use `poddo --cluster` again to re-enter a running cluster sandbox. The existing mounts stay in place. To add a mailbox to a running standalone sandbox or switch paths, stop it first. On a dedicated head node, `auto_mount_cluster = true` in `~/.config/poddo/worker_config.toml` gives every new sandbox access to the configured mailbox, including write access. Leave it off when working across projects with different trust levels.
 
+### Worker projects and offline images
+
+Use `poddo worker register --project /srv/research --save` with your usual worker flags to select a project from any directory. The directory must contain `.poddo/`. Both register and doctor accept `--project DIR` and read `project = "/srv/research"` from the host's `worker_config.toml`. Without either setting they discover the project from the current directory. If an older Poddo left an empty lock directory after interruption, run `poddo worker unregister --force` after checking that registration has stopped. A live file lock still blocks unregister.
+
+For projects with a `.poddo/Containerfile`, put a short name such as `gpu-tools` in `.poddo/name` to use `localhost/poddo-local-gpu-tools` on every host. Use lowercase letters, digits and single hyphens. Without that file the image name includes a hash of the checkout path. Poddo checks the `poddo.project` label before reusing a tag and the `poddo.recipe` checksum to detect Containerfile changes. The project ID defaults to the checkout directory's basename. Set a unique single line in `.poddo/project-id` on both hosts if checkout names differ or unrelated projects share a basename.
+
+Run these commands from the respective project roots. Use a trusted archive because loading replaces local base and proxy tags.
+
+```sh
+# Online host
+poddo images export /media/transfer/poddo.tar
+
+# Offline host with the same project recipe
+poddo images import /media/transfer/poddo.tar
+poddo worker register --offline
+```
+
+Export prepares missing images and saves base, proxy and the optional project image together. Import checks the project and recipe labels before tagging the project image for the local path.
+
+### Nested GPU containers
+
+A worker registered with `--gpus` still needs an NVIDIA CDI specification **inside the worker** for nested Podman. The host's full graphics spec can fail there when hooks try to create `/dev/dri` symlinks or mount EGL and Vulkan files that the worker lacks.
+
+Prepare a CUDA-only CDI YAML for the devices and driver libraries visible inside the worker. Keep the compute device nodes, CUDA libraries and required compute hooks. Omit graphics mounts and the corresponding `create-symlinks` hooks. Mount that file read-only by adding this line to the host's `~/.config/poddo/podman-options.txt` before registration.
+
+```text
+--volume=/srv/cdi/cuda.yaml:/etc/cdi/nvidia.yaml:ro
+```
+
+Alternatively, generate the CUDA-only spec in the task using the worker's visible paths and set `cdi_spec_dirs` under `[engine]` in the task’s containers.conf to the absolute directory containing it. Start the nested container with `podman run --device=nvidia.com/gpu=0 …`. Substitute the device allocated to the task. Check that the inner container can run `nvidia-smi` and a CUDA workload.
+
 ### Configuration Priority
 
 Every setting (single-node sandbox, worker registration, and cluster submission) follows one consistent priority order:
@@ -136,6 +167,8 @@ To customize a project, run `poddo init` at its root on the host. It fills in mi
 | `allowlist.txt` | The full list of allowed sites. `poddo init` starts it with a copy of your global allowlist. |
 | `env.txt` | Environment variables, one literal `KEY=value` per line. Rename `env.txt.example` to enable it. Even an empty file replaces the global environment defaults. Keep secrets out of Git. |
 | `volumes.txt` | Persistent Podman volumes such as `cargo:/home/dev/.cargo`. Use one name and absolute destination per line outside `/workspaces`. |
+| `name` | Optional stable local image name for a project with a Containerfile. See [offline images](#worker-projects-and-offline-images). |
+| `project-id` | Optional portable identity for the image's `poddo.project` label. Defaults to the checkout basename. |
 | `Containerfile` | Project tools and dependencies. Rename `Containerfile.example` to enable it. Start with `ARG BASE` and `FROM $BASE`. The build context is `.poddo/`. |
 | `cluster_config.toml` | Optional safe default limits for `poddo cluster submit` (`default_cpus`, `default_ram_gb`, `default_tags`, `max_return_mb`, etc.). Rename `cluster_config.toml.example` to enable it. |
 
@@ -229,7 +262,13 @@ poddo --cap-add=SETUID --cap-add=SETGID --cap-add=SYS_CHROOT
 
 This repository includes a [development image](.poddo/Containerfile) with Rust, Clippy, nightly rustfmt and rootless Podman. Its [project allowlist](.poddo/allowlist.txt) replaces your global list for this checkout and includes Cargo, Docker Hub and the download hosts used by the nested builds. The [project volumes](.poddo/volumes.txt) retain the Cargo registry and inner Podman images across restarts.
 
-For Rust development, start with plain `poddo`. For nested builds, review the checkout and run the three-capability launch command above from the repository root on the host. Stop an existing sandbox first. The recipe assumes the standard 65,536 subordinate UIDs and GIDs. It uses a separate image store and needs no host Podman socket. Keep the extra capabilities local to this launch.
+For Rust development, start with plain `poddo`. Inside the checkout, `cargo poddo commands --json` runs the working tree CLI. Use `cargo poddo-test`, `cargo poddo-lint` and `cargo +nightly fmt --check` for the repository checks. Running `cargo poddo` without arguments launches a nested sandbox.
+
+The inner CLI's `~/.config/poddo` belongs to the development container. To keep that directory across recreation, run `git apply examples/poddo-dev.patch` once **on the host** before starting a fresh sandbox. Back up any existing inner configuration before stopping the old one. The patch adds a project volume and leaves the image recipe alone.
+
+Agent preferences use separate host mounts. For a missing status line, check `~/.local/state/poddo/agents/codex/config.toml` or `~/.local/state/poddo/agents/claude/settings.json` on the host, adjusting for `PODDO_STATE_DIR` or `XDG_STATE_HOME`. Check any referenced script is available inside the new container. Startup copies host Poddo dotfiles into the home directory, so a stale copy there can overwrite a mounted setting.
+
+For nested builds, review the checkout and run the three-capability launch command above from the repository root on the host. Stop an existing sandbox first. The recipe assumes the standard 65,536 subordinate UIDs and GIDs. It uses a separate image store and needs no host Podman socket. Keep the extra capabilities local to this launch.
 
 Inside the new sandbox, verify the mapping and test the current binary in a temporary workspace. This avoids recursively building the development image.
 

@@ -71,6 +71,7 @@ impl AppPaths {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NodeConfig {
+    pub project: Option<PathBuf>,
     pub name: Option<String>,
     pub mailbox: Option<PathBuf>,
     pub shared_data: Option<PathBuf>,
@@ -236,7 +237,9 @@ pub fn resolve_settings(
         if local.is_symlink() {
             bail!("{} must be a real directory", local.display());
         }
-        for name in ["Containerfile", "allowlist.txt", "env.txt", "volumes.txt", "cluster_config.toml"] {
+        for name in
+            ["Containerfile", "name", "project-id", "allowlist.txt", "env.txt", "volumes.txt", "cluster_config.toml"]
+        {
             let f = local.join(name);
             if f.is_symlink() {
                 bail!("{} must not be a symlink", f.display());
@@ -262,7 +265,20 @@ pub fn resolve_settings(
         }
         if local_file("Containerfile").is_some() {
             recipe_dir = Some(local.clone());
-            image = format!("localhost/poddo-local-{}", loc.name);
+            let name = if let Some(path) = local_file("name") {
+                let value = read_text(&path)?;
+                let name = value.trim();
+                if name.is_empty() || name.len() > 200 || slug(name) != name {
+                    bail!(
+                        "{} must contain a lowercase image name with letters, digits and single hyphens",
+                        path.display()
+                    );
+                }
+                name.to_owned()
+            } else {
+                loc.name.clone()
+            };
+            image = format!("localhost/poddo-local-{name}");
         }
         if let Some(p) = local_file("allowlist.txt") {
             allow_file = p;
@@ -294,7 +310,7 @@ pub fn resolve_settings(
     })
 }
 
-fn strip_comment(line: &str) -> &str {
+pub(crate) fn strip_comment(line: &str) -> &str {
     line.split('#').next().unwrap_or("").trim()
 }
 

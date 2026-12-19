@@ -49,6 +49,8 @@ expect_code() {
 section 'Discover commands and options'
 show --help
 both commands
+show images export --help
+show images import --help
 show worker --help
 show worker run --help
 show cluster --help
@@ -60,8 +62,8 @@ both describe
 # These read-only checks may fail on hosts without a working Podman installation.
 show ls || true
 show ls --json || true
-show worker doctor --scratch scratch || true
-show worker doctor --scratch scratch --json || true
+show worker doctor --project "$PWD" --scratch scratch || true
+show worker doctor --project "$PWD" --scratch scratch --json || true
 both cluster nodes
 
 section 'Start a local worker and preview task placement'
@@ -98,7 +100,7 @@ for ((i=0; i<100; i++)); do
 done
 show cluster status "$id"
 show cluster submit --name second --cmd 'echo another' --json
-show cluster submit --name third --cmd 'echo hello'
+show cluster submit --name third --cmd 'echo hello' --wait --timeout 20
 
 section 'Monitor the cluster, follow logs, and retrieve results'
 # Capture the dashboard once without clearing the terminal or requiring Ctrl-C.

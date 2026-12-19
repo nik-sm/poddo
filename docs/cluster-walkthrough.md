@@ -192,8 +192,9 @@ poddo cluster logs -f "$ID"
 poddo cluster logs "$ID" --stderr
 
 # Block until one or more tasks complete (or pass --wait directly to submit)
-poddo cluster wait "$ID"
-# Exit codes: 0 = succeeded, 1 = failed/timeout, 2 = worker dead/canceled, 124 = wait --timeout
+poddo cluster wait "$ID" --timeout 300
+# Exit codes: 0 = succeeded, 1 = failed/task timeout, 2 = worker dead/canceled
+# 3 = ID invisible for 60 seconds, 124 = client timeout
 ```
 
 ### Step E: Cancel a Running or Queued Task

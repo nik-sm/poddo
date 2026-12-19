@@ -372,10 +372,13 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 fn read_optional_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    if !path.exists() {
-        return Ok(None);
+    match read_json(path) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
-    read_json(path).map(Some)
 }
 
 fn list_dir_names(dir: &Path) -> Vec<String> {

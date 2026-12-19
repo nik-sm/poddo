@@ -6,6 +6,8 @@ Concise reference for orchestrators and subagents dispatching compute jobs with 
 
 Use `poddo commands --json` for the command index and `poddo cluster submit --help` for all task options. Supply exactly one script or `--cmd`. Each `--input` needs a distinct basename.
 
+By default, `submit` limits a task to `--wall-sec 14400` (4 hours total) and `--idle-sec 1800` (30 minutes without activity). Use `--idle-sec 0` to disable the idle limit. Both `submit --wait --timeout SEC` and `wait ID --timeout SEC` limit only the client wait. Without `--timeout`, `submit --wait` keeps waiting through mailbox visibility delays. A separate `wait` retries a missing ID for up to 60 seconds.
+
 For automation, preview the task, capture its ID, then bound how long the client waits.
 
 ```sh
@@ -15,7 +17,7 @@ poddo cluster submit --cmd 'echo ready' --dry-run --json &&
   poddo cluster wait "$id" --timeout 300 --json
 ```
 
-A dry run checks the spec, input paths and matching online nodes without copying inputs or queuing work. `submit --json` returns the ID, name and matching nodes. `submit --wait --json` returns the final result. `wait --json` returns one result for a single distinct ID or an array for multiple IDs. Exit 0 means success, 1 means task failure or task timeout, 2 means worker loss or cancellation, and 124 means the client stopped waiting. A wait timeout leaves the task in place. Inspect `poddo cluster status "$id" --json` before resubmitting. Invalid arguments and setup errors can also exit nonzero, with diagnostics on stderr.
+A dry run checks the spec, input paths and matching online nodes without copying inputs or queuing work. `submit --json` returns the ID, name and matching nodes. `submit --wait --json` returns the final result. `wait --json` returns one result for a single distinct ID or an array for multiple IDs. Exit 0 means success, 1 means task failure or task timeout, 2 means worker loss or cancellation, 3 means an ID remained invisible (`task_not_visible`), and 124 means the client stopped waiting. A wait timeout leaves the task in place. Inspect `poddo cluster status "$id" --json` before resubmitting. Invalid arguments and setup errors can also exit nonzero, with diagnostics on stderr.
 
 Omit `task_id` in a reusable spec so each submission gets a fresh ID. An explicit ID must be unique across queued, running and finished tasks, even with `--force`.
 
@@ -42,7 +44,7 @@ poddo cluster submit --spec ./task.json --input ./config.json ./run.sh
 # Validate without submitting
 poddo cluster submit --dry-run --cpus 16 --ram-gb 64 --cmd 'echo test'
 
-# Wait for completion (exit 0 ok, 1 failed/timeout, 2 worker dead/canceled, 124 wait timeout)
+# Wait for completion (exit 0 ok, 1 failed/timeout, 2 worker dead/canceled, 3 not visible, 124 wait timeout)
 poddo cluster wait <task_id>
 poddo cluster wait <id1> <id2> --any     # wake up as soon as any task completes
 

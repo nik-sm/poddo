@@ -23,6 +23,7 @@ use poddo::{
 struct FakePodmanState {
     log: Vec<String>,
     fail_proxy: bool,
+    project: Option<String>,
     containers: BTreeMap<String, BTreeMap<String, String>>,
     volumes: BTreeSet<String>,
 }
@@ -47,7 +48,17 @@ impl Podman for FakePodman {
             |cond: bool| Ok(CmdOutput { code: i32::from(!cond), stdout: String::new(), stderr: String::new() });
         match args {
             ["container", "exists", name] => status(st.containers.contains_key(*name)),
-            ["image", "exists", name] => status(matches!(*name, "localhost/poddo-base" | "localhost/poddo-proxy")),
+            ["load", "-i", _] => {
+                ok("Loaded image: localhost/poddo-base:latest\nLoaded image: localhost/poddo-transfer-test:latest"
+                    .into())
+            }
+            ["image", "inspect", "-f", fmt, _] if fmt.contains("poddo.project") => {
+                ok(st.project.clone().unwrap_or_default())
+            }
+            ["image", "inspect", "-f", _, _] => ok(format!("{:08x}", crc32fast::hash(b"FROM test"))),
+            ["image", "exists", name] => {
+                status(st.project.is_some() || matches!(*name, "localhost/poddo-base" | "localhost/poddo-proxy"))
+            }
             ["volume", "exists", name] => status(st.volumes.contains(*name)),
             ["volume", "create", name] => {
                 st.volumes.insert((*name).to_string());
@@ -369,7 +380,9 @@ fn worker_and_interactive_sandbox_coexist_without_volume_collision() {
     let mut args = vec!["worker", "register", "--name", "head01", "--mailbox", mb.to_str().unwrap()];
     args.extend(["--shared-data", sd.to_str().unwrap(), "--scratch", sc.to_str().unwrap()]);
     args.extend(["--cpus", "16", "--ram-gb", "64", "--skip-doctor", "--save"]);
-    ctx.cli(&proj, &args).unwrap();
+    args.extend(["--project", proj.to_str().unwrap()]);
+    ctx.cli(tmp.path(), &args).unwrap();
+    assert_eq!(NodeConfig::load(&ctx.paths.worker_config_path).unwrap().project, Some(proj.clone()));
     ctx.cli(&proj, &["--cluster", "--", "true"]).unwrap();
 
     let logs = ctx.runner.logs();
@@ -513,4 +526,65 @@ fn failed_save_leaves_live_access_unchanged() {
                 .contains("invalid sandbox name")
         );
     }
+}
+
+#[test]
+fn session_lock_survives_contention_and_force_clears_only_legacy_directories() {
+    use poddo::sandbox::{SessionLock, SessionNames};
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = TestCtx::new(tmp.path());
+    let names = SessionNames::new(&ctx.paths.state_dir, "worker-node01");
+    let old = ctx.paths.state_dir.join("sessions/worker-node01.lock");
+    fs::create_dir_all(&old).unwrap();
+    let force = ["worker", "unregister", "--force"];
+    ctx.cli(tmp.path(), &force).unwrap();
+    assert!(old.is_file());
+    let lock = SessionLock::acquire(&names).unwrap();
+    assert!(ctx.cli(tmp.path(), &force).is_err());
+    drop(lock);
+    SessionLock::acquire(&names).unwrap();
+}
+
+#[test]
+fn image_transfer_checks_labels_and_retags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = TestCtx::new(tmp.path());
+    let proj = tmp.path().join("research");
+    let local = proj.join(".poddo");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("Containerfile"), "FROM test").unwrap();
+    fs::write(local.join("name"), "gpu-tools\n").unwrap();
+    ctx.cli(&proj, &["images", "export", "images.tar"]).unwrap();
+    let logs = ctx.runner.logs();
+    assert!(logs.iter().any(|l| l.contains("--label poddo.project=research")));
+    assert!(logs.iter().any(|l| l.starts_with(
+        "podman save -m -o images.tar localhost/poddo-base localhost/poddo-proxy localhost/poddo-transfer-"
+    )));
+    ctx.runner.state.lock().project = Some("other".into());
+    let import = ["images", "import", "images.tar"];
+    assert!(ctx.cli(&proj, &import).unwrap_err().to_string().contains("poddo.project"));
+    assert!(!ctx.runner.logs().iter().any(|l| l.starts_with("podman load")));
+    ctx.runner.state.lock().project = Some("research".into());
+    ctx.cli(&proj, &import).unwrap();
+    assert!(
+        ctx.runner
+            .logs()
+            .contains(&"podman tag localhost/poddo-transfer-test:latest localhost/poddo-local-gpu-tools".to_owned())
+    );
+}
+
+#[test]
+fn doctor_reports_each_missing_bind_by_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = TestCtx::new(tmp.path());
+    let file = ctx.paths.config_dir.join("podman-options.txt");
+    fs::write(&file, "# mounts\n--volume=/missing-one:/one\n\n--volume=/missing-two:/two:ro\n--volume=cache:/cache\n")
+        .unwrap();
+    let opts = poddo::config::read_podman_options(&file).unwrap();
+    let app = App { runner: ctx.runner.as_ref(), env: &ctx.env, paths: &ctx.paths, cwd: tmp.path() };
+    let report = run_doctor(app, &NodeConfig::default(), &GpuSelection::None, &opts);
+    let details: Vec<_> = report.checks.iter().filter(|c| c.name == "volume").map(|c| &c.detail).collect();
+    assert_eq!(details.len(), 2);
+    assert!(details.iter().any(|s| s.contains("podman-options.txt:2: --volume=/missing-one")));
+    assert!(details.iter().any(|s| s.contains("podman-options.txt:4: --volume=/missing-two")));
 }

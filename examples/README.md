@@ -33,6 +33,32 @@ poddo describe
 poddo --cap-add=SETUID --cap-add=SETGID --cap-add=SYS_CHROOT
 ```
 
+## Offline image transfer
+
+On the connected host, run the following from a reviewed checkout with a `.poddo/Containerfile`. To use a stable tag across paths, put `gpu-tools` in `.poddo/name` before building. If the checkout directories have different basenames, put the same unique ID in `.poddo/project-id` on both hosts before the first build.
+
+```sh
+cd /src/my-project
+poddo images export /media/transfer/poddo.tar
+```
+
+Transfer the archive and the same project revision to the offline host. Import from its checkout so Poddo can assign the correct local tag even when the path differs. Only load trusted archives. Import replaces the base and proxy tags and checks project and recipe labels before assigning the local project tag.
+
+```sh
+cd /srv/my-project
+poddo images import /media/transfer/poddo.tar
+poddo worker doctor --project "$PWD" --mailbox /mnt/cluster/mailbox --scratch /scratch/poddo
+poddo worker register --project "$PWD" --mailbox /mnt/cluster/mailbox --scratch /scratch/poddo --offline --save
+```
+
+On the head node with the same mailbox configured, bound the client wait independently of the task runtime.
+
+```sh
+poddo cluster submit --cmd 'echo ready' --wait --timeout 300 --json
+```
+
+See [waiting on shared mailboxes](../docs/cluster-setup.md#waiting-on-shared-mailboxes) for SSHFS and NFS behavior and exit codes.
+
 ## Single-Node GPU Passthrough
 
 GPU devices are passed from the host via NVIDIA CDI (never from `.poddo/`):

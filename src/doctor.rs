@@ -167,6 +167,25 @@ pub fn run_doctor(app: App<'_>, opts: &NodeConfig, gpus: &GpuSelection, podman_o
     let App { runner, env, paths, .. } = app;
     let user = username();
     let mut checks = vec![check_podman(runner)];
+    let file = paths.config_dir.join("podman-options.txt");
+    let text = fs::read_to_string(&file).unwrap_or_default();
+    let mut lines = text.lines().enumerate().filter(|(_, s)| !crate::config::strip_comment(s).is_empty());
+    for opt in podman_opts {
+        let line = lines.next();
+        let Some((src, _)) = opt.strip_prefix("--volume=").and_then(|v| v.split_once(':')) else { continue };
+        // Bare names are Podman-managed volumes, not host bind paths.
+        if !src.starts_with(['/', '.']) {
+            continue;
+        }
+        if let Err(err) = fs::metadata(app.cwd.join(src)) {
+            let origin = line.map_or_else(|| "podman option".into(), |(i, _)| format!("{}:{}", file.display(), i + 1));
+            checks.push(CheckItem::fail(
+                "volume",
+                format!("{origin}: {opt}: {err}"),
+                format!("create {src} or correct the mount source"),
+            ));
+        }
+    }
 
     if let Some(enabled) = env.linger_enabled(&user) {
         checks.push(if enabled {

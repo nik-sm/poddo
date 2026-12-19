@@ -26,6 +26,9 @@ use crate::{
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct WorkerPathGpuArgs {
+    /// Project root containing .poddo/ (defaults to discovery from the current directory)
+    #[arg(long, value_name = "DIR")]
+    pub project: Option<PathBuf>,
     /// Shared mailbox directory (rw; e.g. NFS, SSHFS, SMB, or local dir)
     #[arg(long, value_name = "PATH", help_heading = "Paths & Storage")]
     pub mailbox: Option<PathBuf>,
@@ -105,6 +108,7 @@ fn worker_session_names(
 impl WorkerPathGpuArgs {
     fn resolve(self, path: &Path, env: &dyn HostEnv, in_container: bool) -> Result<NodeConfig> {
         let mut cfg = NodeConfig::load(path)?;
+        cfg.project = self.project.or(cfg.project);
         cfg.mailbox = resolve_optional_mailbox(self.mailbox.as_deref(), &cfg, env, in_container);
         cfg.shared_data = self
             .shared_data
@@ -182,12 +186,23 @@ pub(crate) fn resolve_worker_config(
     Ok((cfg, saved, gpus))
 }
 
+fn worker_location(cwd: &Path, saved: &mut NodeConfig) -> Result<WorkspaceLocation> {
+    let Some(project) = &mut saved.project else { return Ok(WorkspaceLocation::locate(cwd)) };
+    let root = cwd.join(&*project);
+    if !root.join(".poddo").is_dir() {
+        bail!("expected a .poddo directory in {}", root.display());
+    }
+    *project = root.canonicalize()?;
+    Ok(WorkspaceLocation::locate(project))
+}
+
 pub fn run_worker_doctor(app: App<'_>, cfg_file: &Path, args: WorkerPathGpuArgs, json: bool) -> Result<i32> {
     let App { env, paths, cwd, .. } = app;
     paths.setup()?;
-    let loc = WorkspaceLocation::locate(cwd);
+    let mut saved = args.resolve(cfg_file, env, false)?;
+    let loc = worker_location(cwd, &mut saved)?;
     let settings = resolve_settings(paths, &loc, false, &[], &[])?;
-    let saved = args.resolve(cfg_file, env, false)?;
+
     let gpus = GpuSelection::parse(saved.gpus.as_deref().unwrap_or("none"))?;
     let report = run_doctor(app, &saved, &gpus, &settings.all_opts);
     if json {
@@ -250,7 +265,7 @@ pub fn register_worker(app: App<'_>, cfg_file: &Path, args: RegisterArgs) -> Res
 
     let (wcfg, mut saved, gpus) = resolve_worker_config(app, args.node, cfg_file, None, false)?;
     let offline = args.offline || saved.offline.unwrap_or(false);
-    let loc = WorkspaceLocation::locate(cwd);
+    let loc = worker_location(cwd, &mut saved)?;
     let mut settings = resolve_settings(paths, &loc, offline, &[], &[])?;
     if !wcfg.gpu_ids.is_empty() && !settings.all_opts.iter().any(|o| o.starts_with("--device=nvidia.com/gpu")) {
         settings.all_opts.push("--device=nvidia.com/gpu=all".into());
@@ -316,12 +331,13 @@ pub fn unregister_worker(
     cfg_file: &Path,
     name_arg: Option<&str>,
     mailbox_arg: Option<&Path>,
+    force: bool,
 ) -> Result<()> {
     let App { runner, env, paths, .. } = app;
     paths.setup()?;
     runner.check_available()?;
     let (name, saved, names) = worker_session_names(app, cfg_file, name_arg)?;
-    let _lock = SessionLock::acquire(&names)?;
+    let _lock = SessionLock::acquire_worker(&names, force)?;
     remove_session(runner, &names, None);
 
     if let Some(p) = resolve_optional_mailbox(mailbox_arg, &saved, env, false) {
