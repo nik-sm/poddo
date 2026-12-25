@@ -1,0 +1,94 @@
+#!/bin/sh
+# PID 1 inside the private guests. Only the server has a virtual disk.
+export PATH=/sbin:/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs dev /dev
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
+stty -echo
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+chmod 1777 /tmp
+ln -s /proc/mounts /etc/mtab
+. /modules/load
+ip link set lo up
+ip link set eth0 up
+hostname "$node"
+if [ "$node" = server ]; then
+    ip link set eth1 up
+    ip addr add 10.0.1.1/24 dev eth0
+    ip addr add 10.0.2.1/24 dev eth1
+    mount -t nfsd nfsd /proc/fs/nfsd
+else
+    ip addr add 10.0.$node.2/24 dev eth0
+fi
+mount -t rpc_pipefs sunrpc /run/rpc_pipefs
+
+# Start two independent proposals. The coordinator can release the second
+# contender and the exact retransmission separately through their pipes.
+stage() {
+    d=$(mktemp -d)
+    mkfifo "$d/submit" "$d/compete"
+    exec 3<>"$d/submit" 4<>"$d/compete"
+    su probe -c "exec share_probe $1 second $2" <&4 >"$d/other" 2>&1 &
+    other=$!
+    await_log "$other" "$d/other" ready || return 1
+    su probe -c "cp $1/$3 $1/saved" || return 1
+    submit "$1" retry "$4,linked" "$4"
+}
+
+submit() {
+    su probe -c "exec env PODLY_DB_TEST_ROOT=$1 PODLY_DB_TEST_ROLE=$2 PODLY_DB_TEST_PAUSE=$3 testdb --exact tests::subprocess --nocapture" <&3 >"$d/log" 2>&1 &
+    pid=$!
+    await_log "$pid" "$d/log" "barrier $4"
+}
+
+await_log() {
+    until grep -q "$3" "$2"; do
+        kill -0 "$1" || { cat "$2"; return 1; }
+        sleep 0.02
+    done
+}
+
+# Require evidence that a real server thread is inside the RPC before
+# interrupting the client. A timeout invalidates this experiment.
+blocked_rpc() {
+    for i in $(seq 1 200); do
+        grep -h "$1" /proc/[0-9]*/stack 2>/dev/null && return
+        sleep 0.03
+    done
+    return 1
+}
+
+issuer_link() {
+    grep -h do_linkat /proc/$pid/task/*/stack
+}
+
+# Reopening the sealed file can grant an NFS read delegation. The LINK
+# frame is already on the stack while the client returns the delegation.
+# Take one sample each time and wait through that preliminary request.
+await_link_rpc() {
+    while stack=$(cat /proc/$pid/task/*/stack); do
+        case "$stack" in
+            *delegreturn*) ;;
+            *fuse_link*|*nfs4_proc_link*)
+                echo "$stack" | grep -E 'fuse_link|nfs4_proc_link'
+                return ;;
+        esac
+        sleep 0.02
+    done
+    return 1
+}
+
+reap_issuer() {
+    wait "$pid"
+    test "$?" = 137 && test ! -d "/proc/$pid" && ! grep -q 'barrier linked' "$d/log"
+}
+
+. /scripts
+uname -a
+echo BOOTED
+while read -r cmd; do
+    eval "$cmd"
+    echo "DONE $?"
+done
+poweroff -f

@@ -1,5 +1,0 @@
-# Run this checkout even when the sandbox has a different poddo on PATH.
-[alias]
-poddo = "run --locked --"
-poddo-test = "test --locked"
-poddo-lint = "clippy --locked --all-targets -- -D warnings"

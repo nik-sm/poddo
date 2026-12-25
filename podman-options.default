@@ -1,8 +1,8 @@
 # Host-only options for every sandbox. Use command-line flags for one project.
 #
-# Format: one option per line, written with "=", no quotes; `#` starts a comment.
-# Each option widens the sandbox (see Podman options in the README). They apply when a sandbox
-# starts; for a running one, use `poddo stop` first.
+# Format: one option per line, written with "=" or as -v SRC:DST:ro, no quotes; `#` starts a comment.
+# Each option widens the sandbox (see "Safety and known limits" in the README). They apply when a sandbox
+# starts; for a running one, use `podly stop` first.
 #
-# Hosts that enforce SELinux (Fedora, RHEL, AlmaLinux) need:
+# Hosts that enforce SELinux (such as Fedora) need:
 # --security-opt=label=disable

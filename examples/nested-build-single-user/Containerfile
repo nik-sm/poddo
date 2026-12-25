@@ -1,4 +1,4 @@
-ARG BASE=localhost/poddo-base
+ARG BASE=localhost/podly-base
 FROM $BASE
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends podman crun uidmap \

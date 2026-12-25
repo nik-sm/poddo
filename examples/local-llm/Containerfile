@@ -1,5 +1,5 @@
 # local-llm: the pi coding agent with a LiteLLM server on the LAN.
-ARG BASE=localhost/poddo-base:latest
+ARG BASE=localhost/podly-base:latest
 FROM $BASE
 
 USER root

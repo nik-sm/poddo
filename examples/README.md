@@ -1,99 +1,44 @@
 # Examples
 
-## CLI tour
+## Project settings
 
-From the repository root, run the following to view examples of help, tables, JSON, raw logs, and expected error codes.
+Each folder contains files for a project's `.podly/`:
 
-```sh
-cargo build --locked && bash examples/cli-tour.sh
-```
+| Folder | Purpose |
+|---|---|
+| `cluster-gpu/` | Defaults for `podly cluster submit`, and volumes for Python and ML caches |
+| `local-llm/` | The `pi` coding agent with a LiteLLM server on the local network |
+| `nested-build-single-user/` | Build single-user images with Podman inside the sandbox |
+| `nested-build-multi-user/` | Build and run multi-user images with Podman inside the sandbox |
 
-The tour demonstrates cluster scheduling directly on the host. It starts `poddo worker run` as a local background process, executing the example tasks as your user. The worker and the cluster commands communicate through the same temporary mailbox, configured via `PODDO_MAILBOX`. The tour also creates a private temporary project, configuration and state directory, then stops the worker and removes the temporary files. The read-only `ls` and `worker doctor` checks can report host Podman errors. The remaining examples work without Podman.
-
-For normal sandboxed cluster usage, follow the [cluster setup guide](../docs/cluster-setup.md). Run `poddo worker register` on each worker host to start a sandboxed worker, and use `poddo --cluster` to open an interactive sandbox with access to the shared mailbox.
-
-## Project configurations
-
-Each folder holds a sample `.poddo/` project configuration:
-
-- `cluster-gpu/`: project-local cluster submission defaults (`cluster_config.toml`) and persistent Python/ML caches (`volumes.txt`).
-- `local-llm/`: connect to a LAN LiteLLM server and install the `pi` coding agent.
-- `nested-build-single-user/`: build single-user OCI images with rootless Podman inside the sandbox.
-- `nested-build-multi-user/`: build and run multi-user OCI images with rootless Podman inside the sandbox.
-
-## Applying an Example to Your Project
-
-Copy the example's files into your project's `.poddo/` directory, review them, and start `poddo`. For example, to apply `nested-build-multi-user`:
+Copy the files into your project, review them, and start the sandbox. For example:
 
 ```sh
 cd ~/src/my-project
-mkdir -p .poddo
-cp /path/to/poddo/examples/nested-build-multi-user/* .poddo/
-poddo describe
-poddo --cap-add=SETUID --cap-add=SETGID --cap-add=SYS_CHROOT
+mkdir -p .podly
+cp /path/to/podly/examples/nested-build-multi-user/* .podly/
+podly run --cap-add=SETUID --cap-add=SETGID --cap-add=SYS_CHROOT
 ```
 
-## Offline image transfer
+## Status line for Claude Code
 
-On the connected host, run the following from a reviewed checkout with a `.poddo/Containerfile`. To use a stable tag across paths, put `gpu-tools` in `.poddo/name` before building. If the checkout directories have different basenames, put the same unique ID in `.poddo/project-id` on both hosts before the first build.
+[claude-statusline](claude-statusline) shows the model, context and usage limits.
+
+## Dashboard demo
+
+This runs three small workers and example jobs on one Linux machine, without Podman. The jobs run directly as your user.
 
 ```sh
-cd /src/my-project
-poddo images export /media/transfer/poddo.tar
+cargo build --locked
+bash examples/demo.sh
 ```
 
-Transfer the archive and the same project revision to the offline host. Import from its checkout so Poddo can assign the correct local tag even when the path differs. Only load trusted archives. Import replaces the base and proxy tags and checks project and recipe labels before assigning the local project tag.
+The dashboard opens. One job fails, one is too large for any machine, and one waits for a machine of its own. Press `q` to stop and remove everything.
+
+## Scheduling in Rust
+
+[podly_tasks.rs](podly_tasks.rs) uses the scheduler as a library, with a temporary database. Two workers compete for one job, and one of them loses its reply and recovers. A second job is canceled before it starts.
 
 ```sh
-cd /srv/my-project
-poddo images import /media/transfer/poddo.tar
-poddo worker doctor --project "$PWD" --mailbox /mnt/cluster/mailbox --scratch /scratch/poddo
-poddo worker register --project "$PWD" --mailbox /mnt/cluster/mailbox --scratch /scratch/poddo --offline --save
-```
-
-On the head node with the same mailbox configured, bound the client wait independently of the task runtime.
-
-```sh
-poddo cluster submit --cmd 'echo ready' --wait --timeout 300 --json
-```
-
-See [waiting on shared mailboxes](../docs/cluster-setup.md#waiting-on-shared-mailboxes) for SSHFS and NFS behavior and exit codes.
-
-## Single-Node GPU Passthrough
-
-GPU devices are passed from the host via NVIDIA CDI (never from `.poddo/`):
-
-```sh
-# One-time host setup (requires nvidia-container-toolkit)
-sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-
-# Expose all host GPUs (or nvidia.com/gpu=0 for one GPU) to a standalone sandbox
-poddo --device=nvidia.com/gpu=all -- nvidia-smi
-
-# Or enable by default for every sandbox on this host:
-echo '--device=nvidia.com/gpu=all' >> ~/.config/poddo/podman-options.txt
-```
-
-## Multi-Node Cluster & GPU Workers
-
-Copy `examples/cluster-gpu/*` into `.poddo/`, register your worker nodes on the host, and dispatch jobs from a head node launched with `poddo --cluster` (see [docs/cluster-setup.md](../docs/cluster-setup.md) and [docs/cluster-walkthrough.md](../docs/cluster-walkthrough.md)):
-
-```sh
-# On a GPU worker host:
-poddo worker register \
-  --name gpu01 \
-  --mailbox /mnt/cluster/mailbox \
-  --shared-data /mnt/cluster/data \
-  --scratch /scratch/poddo-scratch \
-  --gpus auto \
-  --save
-
-# On the head node, set mailbox and shared_data in ~/.config/poddo/worker_config.toml
-# to the corresponding local mount paths. Stop any standalone sandbox first.
-# From your project directory on the head node:
-poddo --cluster
-
-# Inside the sandbox (or directly on the host):
-poddo cluster nodes
-poddo cluster submit --name gpu-smoke --gpus 1 --cpus 4 --ram-gb 16 --cmd 'nvidia-smi' --wait
+cargo run --locked --example podly_tasks
 ```

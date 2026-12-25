@@ -1,0 +1,16 @@
+[package]
+name = "podly-db"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Podly DB provides embedded transactions over a shared filesystem"
+license = "MIT"
+repository = "https://github.com/nik-sm/podly"
+
+[dependencies]
+getrandom = "0.4"
+rustix = { version = "1", features = ["fs", "try_close"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

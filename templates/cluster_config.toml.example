@@ -1,4 +1,4 @@
-# Optional project-local safe defaults for `poddo cluster submit`.
+# Optional project-local safe defaults for `podly cluster submit`.
 # Rename to `cluster_config.toml` to enable.
 # Priority: CLI arguments > task JSON > this file > built-in defaults.
 # Host paths and device options are rejected here for security.
@@ -8,7 +8,5 @@
 # default_ram_gb = 32
 # default_gpus = 0
 # default_disk_gb = 20
-# default_wall_sec = 14400
-# default_idle_sec = 1800
+# default_time_limit_sec = 14400
 # default_tags = ["avx2"]
-# max_return_mb = 512

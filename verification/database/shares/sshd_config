@@ -1,0 +1,8 @@
+HostKey /etc/server
+AuthorizedKeysFile /etc/client.pub
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers probe
+DisableForwarding yes
+Subsystem sftp internal-sftp
+ForceCommand internal-sftp

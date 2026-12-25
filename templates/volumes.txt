@@ -1,6 +1,10 @@
 # Podman volumes that keep a folder of this project's sandbox across restarts, such as caches.
-# They apply when the sandbox starts; for a running one, use `poddo stop` first.
+# They apply when the sandbox starts; for a running one, use `podly stop` first.
 #
-# Format: NAME:/path/in/the/sandbox, one per line. The volume is named poddo-<project>-NAME.
+# Format: NAME:/path/in/the/sandbox, one per line. Podly adds an owner suffix to the volume name.
 #
-# cargo:/home/dev/.cargo
+# Example for Rust, together with these two lines in env.txt:
+#   CARGO_HOME=/home/dev/cache/cargo
+#   CARGO_TARGET_DIR=/home/dev/cache/target
+#
+# cache:/home/dev/cache

@@ -4,11 +4,11 @@ use std::{
     io::Read,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 /// Fluent builder for subprocess argument lists.
 #[derive(Debug, Clone, Default)]
@@ -82,17 +82,26 @@ pub trait Podman: Send + Sync {
                 "podman not found (Ubuntu: apt install podman; Fedora: dnf install podman; macOS: brew install podman)"
             );
         }
-        if !self.output(&["version"])?.success() {
-            bail!("podman does not answer (on macOS: podman machine start)");
+        let version = self.checked(&["version", "--format", "{{.Client.Version}}"], "`podman version` failed")?;
+        let mut parts = version.stdout.trim().split('.').map_while(|n| n.parse::<u32>().ok());
+        if let (Some(major), Some(minor)) = (parts.next(), parts.next()) {
+            ensure!((major, minor) >= (4, 3), "Podman {major}.{minor} is too old. Install 4.3 or later");
         }
         Ok(())
     }
 
     fn checked(&self, args: &[&str], context: &str) -> Result<CmdOutput> {
         let out = self.output(args)?;
-        if !out.success() {
-            bail!("{context}: {}", out.stderr.trim());
-        }
+        let fix = if out.stderr.contains("unresolvable CDI devices") {
+            "\nPodman cannot find the GPUs. Describe them once with \
+             `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`"
+        } else {
+            ""
+        };
+        // Podman logs its own cleanup before it says what went wrong.
+        let start = if out.stderr.starts_with("Error: ") { 0 } else { out.stderr.find("\nError: ").unwrap_or(0) };
+        let reason = out.stderr.get(start..).unwrap_or_default().trim();
+        ensure!(out.success(), "{context}: {reason}{fix}");
         Ok(out)
     }
 
@@ -116,25 +125,73 @@ pub trait Podman: Send + Sync {
         self.output(&[kind, "exists", name]).is_ok_and(|o| o.success())
     }
 
-    fn running(&self, container: &str) -> bool {
-        self.inspect("container", "{{.State.Running}}", container).as_deref() == Some("true")
+    // An unavailable Podman server is not evidence that a container stopped.
+    fn check_running(&self, container: &str) -> Result<bool> {
+        let out = self.output(&["container", "inspect", "-f", "{{.State.Running}}", container])?;
+        match (out.code, out.stdout.trim()) {
+            (0, "true") => Ok(true),
+            (0, "false") => Ok(false),
+            _ if self.output(&["container", "exists", container])?.code == 1 => Ok(false),
+            _ => bail!("cannot inspect {container}: {}", out.stderr.trim()),
+        }
     }
 
-    fn container_label(&self, container: &str, label: &str) -> Option<String> {
-        self.inspect("container", &format!("{{{{index .Config.Labels \"{label}\"}}}}"), container)
+    fn running(&self, container: &str) -> bool {
+        self.inspect("container", "{{.State.Running}}", container).as_deref() == Some("true")
     }
 }
 
 pub struct OsPodman;
 
-fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Result<String>> {
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
+        let mut bytes = Vec::new();
+        pipe.context("missing Podman output pipe")?.read_to_end(&mut bytes)?;
+        Ok(String::from_utf8(bytes)?)
     })
+}
+
+// A descendant may keep either pipe open after Podman exits. Accept its
+// inventory only after both readers reach EOF within the same timeout.
+fn capture(mut child: Child, timeout: Duration) -> Result<CmdOutput> {
+    let start = Instant::now();
+    let stdout = spawn_pipe_reader(child.stdout.take());
+    let stderr = spawn_pipe_reader(child.stderr.take());
+    loop {
+        let status = child.try_wait()?;
+        if let Some(st) = status
+            && stdout.is_finished()
+            && stderr.is_finished()
+        {
+            return Ok(CmdOutput {
+                code: st.code().context("podman terminated by signal")?,
+                stdout: stdout.join().ok().context("cannot read Podman stdout")??,
+                stderr: stderr.join().ok().context("cannot read Podman stderr")??,
+            });
+        }
+        if start.elapsed() >= timeout {
+            if status.is_none() {
+                child.kill()?;
+                child.wait()?;
+            }
+            // Let any remaining readers finish on EOF. Never trust partial output.
+            bail!("timed out after {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn inherited_pipe_cannot_confirm_an_empty_inventory() {
+    let mut child = Command::new("sh")
+        .args(["-c", "sleep 1 & echo '[]'"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let error = capture(child, Duration::from_millis(100)).unwrap_err();
+    assert!(error.to_string().contains("timed out"));
 }
 
 impl Podman for OsPodman {
@@ -144,38 +201,23 @@ impl Podman for OsPodman {
             .output()
             .with_context(|| format!("failed to run `podman {}`", args.join(" ")))?;
         Ok(CmdOutput {
-            code: out.status.code().unwrap_or(1),
+            // Podman's "exists" returns 1 for confirmed absence. A killed
+            // client leaves the answer unknown.
+            code: out.status.code().context("podman terminated by signal")?,
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
 
     fn output_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<CmdOutput> {
-        let mut child = Command::new("podman")
+        let child = Command::new("podman")
             .args(args)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("failed to spawn `podman {}`", args.join(" ")))?;
-        let (t_out, t_err) = (spawn_pipe_reader(child.stdout.take()), spawn_pipe_reader(child.stderr.take()));
-        let start = Instant::now();
-        let status = loop {
-            if let Some(st) = child.try_wait()? {
-                break st;
-            }
-            if start.elapsed() >= timeout {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = (t_out.join(), t_err.join());
-                bail!("command `podman {}` timed out after {}s", args.join(" "), timeout.as_secs());
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        };
-        Ok(CmdOutput {
-            code: status.code().unwrap_or(1),
-            stdout: String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned(),
-            stderr: String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned(),
-        })
+        capture(child, timeout).with_context(|| format!("command `podman {}` failed", args.join(" ")))
     }
 
     fn status(&self, args: &[&str]) -> Result<i32> {
@@ -275,58 +317,26 @@ pub fn logical_cpus() -> u32 {
     std::thread::available_parallelism().ok().and_then(|n| u32::try_from(n.get()).ok()).unwrap_or(1)
 }
 
-pub fn cpu_isa() -> String {
-    if let Ok(text) = fs::read_to_string("/proc/cpuinfo") {
-        let flags = text.lines().find(|l| l.starts_with("flags")).unwrap_or("");
-        for isa in ["avx512bw", "avx512f", "avx2", "avx", "sse4_2"] {
-            if flags.split_whitespace().any(|f| f == isa) {
-                return if isa.starts_with("avx512") { "avx512".into() } else { isa.into() };
-            }
-        }
-    }
-    std::env::consts::ARCH.into()
+/// The processor type and the vector instructions that jobs often ask for.
+pub fn cpu_tags() -> Vec<String> {
+    let info = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let flags: Vec<_> = info.lines().find(|l| l.starts_with("flags")).unwrap_or("").split_whitespace().collect();
+    let known = [("avx2", "avx2"), ("avx512f", "avx512")];
+    let vector = known.iter().filter(|(flag, _)| flags.contains(flag)).map(|(_, tag)| *tag);
+    vector.chain([std::env::consts::ARCH]).map(Into::into).collect()
+}
+
+pub fn mem_gb() -> u64 {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())
+        })
+        .map_or(8, |kb| (kb >> 20).max(1))
 }
 
 #[allow(unsafe_code)]
-pub fn load_1m() -> f64 {
-    let mut avg = [0.0f64; 3];
-    if unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) } >= 1 { (avg[0] * 100.0).round() / 100.0 } else { 0.0 }
-}
-
-#[allow(unsafe_code)]
-pub fn mem_gb() -> (u64, u64) {
-    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
-        let gb = |key: &str| {
-            let value = text.lines().filter_map(|line| line.split_once(':')).rfind(|(k, _)| k.trim() == key)?.1;
-            let kb = value.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            Some(kb / (1024 * 1024))
-        };
-        let total = gb("MemTotal").unwrap_or_default().max(1);
-        let available = gb("MemAvailable").or_else(|| gb("MemFree")).unwrap_or_default();
-        return (total, available);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let (mut mem, mut len) = (0u64, std::mem::size_of::<u64>());
-        if unsafe {
-            libc::sysctlbyname(
-                c"hw.memsize".as_ptr(),
-                std::ptr::from_mut(&mut mem).cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        } == 0
-        {
-            let gb = (mem / (1024 * 1024 * 1024)).max(1);
-            return (gb, gb / 2);
-        }
-    }
-    (8, 4)
-}
-
-#[allow(unsafe_code)]
-pub fn statvfs_free_gb(path: &Path) -> Result<u64> {
+pub fn free_bytes(path: &Path) -> Result<u64> {
     let probe = if path.exists() { path } else { path.parent().unwrap_or(Path::new("/")) };
     let cpath =
         CString::new(probe.as_os_str().as_bytes()).with_context(|| format!("invalid path {}", probe.display()))?;
@@ -335,5 +345,29 @@ pub fn statvfs_free_gb(path: &Path) -> Result<u64> {
         return Err(std::io::Error::last_os_error()).with_context(|| format!("statvfs failed for {}", probe.display()));
     }
     let bytes = u128::from(st.f_bavail) * u128::from(st.f_frsize);
-    Ok(u64::try_from(bytes / (1024 * 1024 * 1024)).unwrap_or(u64::MAX))
+    Ok(u64::try_from(bytes).unwrap_or(u64::MAX))
+}
+
+pub fn statvfs_free_gb(path: &Path) -> Result<u64> {
+    Ok(free_bytes(path)? >> 30)
+}
+
+#[test]
+fn podman_errors_are_short_and_explain_missing_gpus() {
+    struct Failing(&'static str);
+    impl Podman for Failing {
+        fn output(&self, _: &[&str]) -> Result<CmdOutput> {
+            Ok(CmdOutput { code: 125, stdout: String::new(), stderr: self.0.into() })
+        }
+        fn status(&self, _: &[&str]) -> Result<i32> {
+            Ok(125)
+        }
+        fn available(&self) -> bool {
+            true
+        }
+    }
+    let message = |stderr| Failing(stderr).checked(&[], "failed to start").unwrap_err().to_string();
+    assert_eq!(message("time=1 msg=\"cleanup\"\nError: no network\n"), "failed to start: Error: no network");
+    assert_eq!(message("no such image\n"), "failed to start: no such image");
+    assert!(message("Error: unresolvable CDI devices nvidia.com/gpu=all").contains("nvidia-ctk cdi generate"));
 }

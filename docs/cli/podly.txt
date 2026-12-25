@@ -1,0 +1,20 @@
+Sandbox:
+  podly run                Start or re-enter this folder's sandbox
+  podly tmp -- CMD         Run one command in a disposable sandbox
+  podly allow HOST         Let the running sandbox reach another site
+  podly stop               Stop this folder's sandbox
+  podly ls, attach         List running sandboxes, or enter one by name
+  podly init, info         Create this folder's settings, or show them
+  podly build, images      Rebuild images, or copy them to an offline host
+
+Jobs (Linux):
+  podly worker start       Let this machine run jobs
+  podly cluster submit     Queue a script or a command
+  podly cluster status     Show jobs and how they ended
+  podly cluster dashboard  Watch machines and jobs
+
+Database:
+  podly db                 Keep keys and values in a shared folder, without a server
+
+Add --help to any command for its options and examples.
+List every command with `podly commands`, or `podly commands --json` for scripts and agents.

@@ -1,9 +1,0 @@
---- a/.poddo/volumes.txt
-+++ b/.poddo/volumes.txt
-@@ -1,3 +1,6 @@
- # Nested overlay storage needs its own volume. Keep the toolchain in the image.
- containers:/home/dev/.local/share/containers
- cargo-registry:/home/dev/.cargo/registry
-+
-+# Keep the inner CLI configuration when the development sandbox is recreated.
-+poddo-config:/home/dev/.config/poddo

@@ -1,13 +1,19 @@
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
+use clap::builder::styling::AnsiColor;
 use serde::Serialize;
 
 use crate::{
     cli::App,
-    config::{AppPaths, NodeConfig},
-    output::{heading, state_style},
-    runner::{GpuInfo, Podman, SelinuxMode, statvfs_free_gb, username},
+    config::NodeConfig,
+    mailbox::Mailbox,
+    output::{heading, hint, ink},
+    runner::{GpuInfo, username},
     sandbox::selinux_unhandled,
 };
 
@@ -54,221 +60,149 @@ impl GpuSelection {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CheckStatus {
-    Pass,
-    Fail,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CheckItem {
-    pub name: String,
-    pub status: CheckStatus,
-    pub detail: String,
-    pub fix: Option<String>,
-}
-
-impl CheckItem {
-    fn pass(name: &str, detail: impl Into<String>) -> Self {
-        Self { name: name.into(), status: CheckStatus::Pass, detail: detail.into(), fix: None }
+fn probe_mailbox(mb: &Path) -> Result<()> {
+    if !mb.is_dir() {
+        bail!("no such folder. Create it, or check that it is mounted");
     }
+    use std::os::unix::fs::MetadataExt;
 
-    fn fail(name: &str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
-        Self { name: name.into(), status: CheckStatus::Fail, detail: detail.into(), fix: Some(fix.into()) }
+    use podly_db::{Change, Database, Outcome};
+
+    // Validate the mailbox read-only. Exercise the actual backend in
+    // a disposable sibling, never against the scheduler's revisions.
+    Mailbox::new(mb).list_task_ids()?;
+    let tmp = tempfile::Builder::new().prefix(".podly-doctor-").tempdir_in(mb)?;
+    let mut db = Database::create(tmp.path().join("data"))?;
+    let snapshot = db.snapshot()?;
+    let first = snapshot.prepare([Change::Put(b"k".to_vec(), b"first".to_vec())])?;
+    let second = snapshot.prepare([Change::Put(b"k".to_vec(), b"second".to_vec())])?;
+    first.save(tmp.path().join("first.attempt"))?;
+    if db.commit(&first)? != Outcome::Committed
+        || db.commit(&second)? != Outcome::Conflict
+        || db.resolve(&first)? != Outcome::Committed
+    {
+        bail!("cannot confirm an exclusive database commit");
     }
+    let file = tmp.path().join("first.attempt");
+    // Others judge by the time in a heartbeat whether this worker is alive.
+    let there = jiff::Timestamp::try_from(file.metadata()?.modified()?)?;
+    let ahead = jiff::Timestamp::now().as_second() - there.as_second();
+    ensure!(
+        ahead.abs() <= 30,
+        "the clocks here and on its server differ by {} seconds. Synchronize both, for example with chrony",
+        ahead.abs()
+    );
+    let linked = tmp.path().join("linked");
+    fs::hard_link(&file, &linked)?;
+    let a = file.metadata()?;
+    let b = linked.metadata()?;
+    if (a.dev(), a.ino(), a.len()) != (b.dev(), b.ino(), b.len()) {
+        bail!("hard link identity mismatch");
+    }
+    Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
+fn probe_scratch(path: &Path) -> Result<()> {
+    crate::mailbox::check_scratch(path)?;
+    fs::create_dir_all(path)?;
+    tempfile::NamedTempFile::new_in(path)?.write_all(b"ok")?;
+    Ok(())
+}
+
+/// The host folder or file of a --volume option. None for a volume in Podman's storage.
+pub(crate) fn host_source(option: &str) -> Option<&Path> {
+    let source = option.strip_prefix("--volume=")?.split(':').next()?;
+    source.starts_with('/').then(|| Path::new(source))
+}
+
+/// Podman's own message does not say which line is wrong.
+pub(crate) fn check_volume(option: &str) -> Result<()> {
+    if let Some(source) = host_source(option) {
+        ensure!(source.exists(), "{option}: there is no {}", source.display());
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
 pub struct DoctorReport {
     pub host: String,
-    pub checks: Vec<CheckItem>,
-    pub passed: usize,
-    pub failed: usize,
+    pub issues: Vec<String>,
+    /// Worth knowing, but the worker can start.
+    pub warnings: Vec<String>,
 }
 
-fn check_podman(runner: &dyn Podman) -> CheckItem {
-    if !runner.available() {
-        return CheckItem::fail(
-            "podman",
-            "podman not found on PATH",
-            "sudo dnf install podman   # or apt install podman / brew install podman",
-        );
-    }
-    if runner.output(&["info"]).is_ok_and(|o| o.success()) {
-        CheckItem::pass("podman", "ready")
-    } else {
-        CheckItem::fail(
-            "podman",
-            "`podman info` failed",
-            "on macOS run `podman machine start`; on Linux check rootless subuid/subgid",
-        )
-    }
-}
-
-fn check_scratch(paths: &AppPaths, scratch: Option<&Path>) -> CheckItem {
-    let Some(sc) = scratch else {
-        return CheckItem::fail(
-            "scratch",
-            "no local scratch path configured",
-            format!(
-                "pass --scratch PATH (e.g. /scratch/poddo-scratch or ~/poddo-scratch) or set `scratch` in {}",
-                paths.worker_config_path.display()
-            ),
-        );
-    };
-    let writable = fs::create_dir_all(sc).and_then(|()| {
-        let mut probe = tempfile::NamedTempFile::new_in(sc)?;
-        probe.write_all(b"ok")
-    });
-    if writable.is_err() {
-        return CheckItem::fail(
-            "scratch",
-            format!("{} is not writable", sc.display()),
-            format!("mkdir -p {} && chmod u+rwx {}", sc.display(), sc.display()),
-        );
-    }
-    let free = statvfs_free_gb(sc).map(|gb| format!(", {gb} GB free")).unwrap_or_default();
-    CheckItem::pass("scratch", format!("{} (writable{free})", sc.display()))
-}
-
-fn probe_mailbox(mb: &Path) -> CheckItem {
-    if !mb.is_dir() {
-        return CheckItem::fail(
-            "mailbox",
-            format!("{} does not exist or is not a directory", mb.display()),
-            format!("mount shared mailbox at {} or pass --mailbox PATH", mb.display()),
-        );
-    }
-    let probe = (|| -> Result<()> {
-        let dir_a = tempfile::tempdir_in(mb)?;
-        let dir_b = tempfile::tempdir_in(mb)?;
-        let (item_a, item_b) = (dir_a.path().join("item"), dir_b.path().join("item"));
-        fs::create_dir(&item_a)?;
-        fs::write(item_a.join("probe.txt"), b"probe\n")?;
-        fs::rename(&item_a, &item_b)?;
-        if fs::read_to_string(item_b.join("probe.txt"))? != "probe\n" {
-            bail!("unexpected content after cross-dir rename");
+impl DoctorReport {
+    pub fn print(&self) {
+        let ready = self.issues.is_empty();
+        let style = ink(io::stdout(), if ready { AnsiColor::Green } else { AnsiColor::Red });
+        println!("{}", heading(format_args!("Worker checks on {}", self.host)));
+        for issue in &self.issues {
+            println!("  {style}FAIL{style:#}  {}", issue.replace('\n', "\n        "));
         }
-        Ok(())
-    })();
-
-    match probe {
-        Ok(()) => CheckItem::pass("mailbox", format!("{} (rw, rename ok)", mb.display())),
-        Err(e) => CheckItem::fail(
-            "mailbox",
-            format!("{} failed write/cross-dir rename probe: {e}", mb.display()),
-            "verify write permissions and POSIX cross-directory rename support on the shared mount",
-        ),
+        let yellow = ink(io::stdout(), AnsiColor::Yellow);
+        for warning in &self.warnings {
+            println!("  {yellow}WARN{yellow:#}  {}", warning.replace('\n', "\n        "));
+        }
+        if ready {
+            println!("  {style}PASS{style:#}  Podman, host settings, storage and GPUs");
+            println!("Start the worker with {} and the same options", hint("podly worker start"));
+        } else {
+            println!("Fix the above, then repeat {}", hint("podly worker doctor"));
+        }
     }
 }
 
 pub fn run_doctor(app: App<'_>, opts: &NodeConfig, gpus: &GpuSelection, podman_opts: &[String]) -> DoctorReport {
     let App { runner, env, paths, .. } = app;
-    let user = username();
-    let mut checks = vec![check_podman(runner)];
-    let file = paths.config_dir.join("podman-options.txt");
-    let text = fs::read_to_string(&file).unwrap_or_default();
-    let mut lines = text.lines().enumerate().filter(|(_, s)| !crate::config::strip_comment(s).is_empty());
+    let (mut issues, mut warnings) = (Vec::new(), Vec::new());
+    if let Err(err) = runner.checked(&["info"], "check rootless Podman with `podman info`") {
+        issues.push(format!("podman: {err:#}"));
+    }
     for opt in podman_opts {
-        let line = lines.next();
-        let Some((src, _)) = opt.strip_prefix("--volume=").and_then(|v| v.split_once(':')) else { continue };
-        // Bare names are Podman-managed volumes, not host bind paths.
-        if !src.starts_with(['/', '.']) {
-            continue;
-        }
-        if let Err(err) = fs::metadata(app.cwd.join(src)) {
-            let origin = line.map_or_else(|| "podman option".into(), |(i, _)| format!("{}:{}", file.display(), i + 1));
-            checks.push(CheckItem::fail(
-                "volume",
-                format!("{origin}: {opt}: {err}"),
-                format!("create {src} or correct the mount source"),
-            ));
+        if let Err(err) = check_volume(opt) {
+            issues.push(format!("volume: {err}"));
         }
     }
-
-    if let Some(enabled) = env.linger_enabled(&user) {
-        checks.push(if enabled {
-            CheckItem::pass("linger", format!("enabled for {user}"))
-        } else {
-            CheckItem::fail(
-                "linger",
-                format!("disabled for {user} (worker stops when SSH closes)"),
-                format!("sudo loginctl enable-linger {user}"),
-            )
-        });
+    let user = username();
+    if env.linger_enabled(&user) == Some(false) {
+        warnings.push(format!(
+            "this worker and its jobs may be stopped when you log out of this machine. \
+             To keep them running, run this once:\nsudo loginctl enable-linger {user}"
+        ));
     }
-
-    match env.selinux_mode() {
-        SelinuxMode::Enforcing if selinux_unhandled(env, podman_opts) => {
-            checks.push(CheckItem::fail(
-                "selinux",
-                "Enforcing, but --security-opt=label=disable is missing",
-                format!(
-                    "echo --security-opt=label=disable >> {}",
-                    paths.config_dir.join("podman-options.txt").display()
-                ),
-            ));
+    if selinux_unhandled(env, podman_opts) {
+        issues.push(format!(
+            "SELinux enforcing, add --security-opt=label=disable to {}",
+            paths.config_dir.join("podman-options.txt").display()
+        ));
+    }
+    let config = paths.worker_config_path.display();
+    match &opts.mailbox {
+        None => issues.push(format!("pass --mailbox or set mailbox in {config}")),
+        Some(path) => {
+            if let Err(err) = probe_mailbox(path) {
+                issues.push(format!("mailbox {}: {err:#}", path.display()));
+            }
         }
-        SelinuxMode::Enforcing => {
-            checks.push(CheckItem::pass("selinux", "Enforcing, --security-opt=label=disable configured"))
+    }
+    if let Some(path) = &opts.shared_data
+        && let Err(err) = fs::read_dir(path)
+    {
+        issues.push(format!("shared data {}: {err}", path.display()));
+    }
+    match &opts.scratch {
+        None => issues.push(format!("pass --scratch or set scratch in {config}")),
+        Some(path) => {
+            if let Err(err) = probe_scratch(path) {
+                issues.push(format!("scratch {}: {err:#}", path.display()));
+            }
         }
-        SelinuxMode::Permissive => checks.push(CheckItem::pass("selinux", "Permissive")),
-        SelinuxMode::Disabled => {}
     }
-
-    checks.push(match opts.mailbox {
-        Some(ref mb) => probe_mailbox(mb),
-        None => CheckItem::fail(
-            "mailbox",
-            "no mailbox path configured",
-            format!("pass --mailbox PATH or set `mailbox` in {}", paths.worker_config_path.display()),
-        ),
-    });
-
-    if let Some(ref sd) = opts.shared_data {
-        checks.push(if sd.is_dir() && fs::read_dir(sd).is_ok() {
-            CheckItem::pass("shared_data", format!("{} (readable)", sd.display()))
-        } else {
-            CheckItem::fail(
-                "shared_data",
-                format!("{} does not exist or is not readable", sd.display()),
-                format!("verify mount and permissions on {}", sd.display()),
-            )
-        });
-    }
-
-    checks.push(check_scratch(paths, opts.scratch.as_deref()));
-
     if gpus.is_enabled() {
-        let host_gpus = env.host_gpus();
-        checks.push(match host_gpus.first() {
-            Some(first) => CheckItem::pass("gpu", format!("{}x {} detected on host", host_gpus.len(), first.name)),
-            None => CheckItem::fail(
-                "gpu",
-                "GPUs requested, but `nvidia-smi` reported no GPUs on host",
-                "pass --gpus none to register as a CPU-only worker",
-            ),
-        });
-    }
-
-    let failed = checks.iter().filter(|c| c.status == CheckStatus::Fail).count();
-    DoctorReport { host: env.hostname(), passed: checks.len().saturating_sub(failed), failed, checks }
-}
-
-pub fn print_doctor_report(report: &DoctorReport) {
-    let title = heading();
-    println!("{title}poddo worker doctor{title:#} (host: {})\n", report.host);
-    for c in &report.checks {
-        let tag = match c.status {
-            CheckStatus::Pass => "PASS",
-            CheckStatus::Fail => "FAIL",
-        };
-        let style = state_style(tag);
-        println!("  {style}{tag:<4}{style:#}  {:<14}  {}", c.name, c.detail);
-        if let Some(ref fix) = c.fix {
-            println!("        fix: {fix}");
+        let host = env.host_gpus();
+        if gpus.resolve_ids(&host).iter().any(|id| !host.iter().any(|gpu| gpu.index == *id)) {
+            issues.push("requested GPUs missing, check nvidia-smi -L or pass --gpus none".into());
         }
     }
-    println!("\ndoctor: {} passed, {} failed", report.passed, report.failed);
+    DoctorReport { host: env.hostname(), issues, warnings }
 }

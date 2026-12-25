@@ -11,6 +11,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -20,13 +25,12 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            musl: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
           - target: aarch64-apple-darwin
             os: macos-latest
-            musl: false
           - target: x86_64-apple-darwin
             os: macos-latest
-            musl: false
     steps:
       - uses: actions/checkout@v4
 
@@ -40,47 +44,65 @@ jobs:
             exit 1
           fi
 
-      - name: Install musl-tools
-        if: matrix.musl
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
       - name: Add Rust target
         run: rustup target add ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          # An older Linux must not need this machine's libraries.
+          if [[ "${{ matrix.target }}" == *musl ]]; then
+            if readelf -d "target/${{ matrix.target }}/release/podly" | grep NEEDED; then exit 1; fi
+          fi
 
       - name: Package archive
         shell: bash
         run: |
-          archive="poddo-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
-          tar -czf "$archive" -C "target/${{ matrix.target }}/release" poddo
+          archive="podly-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
+          tar -czf "$archive" LICENSE -C "target/${{ matrix.target }}/release" podly
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
         id: pkg
 
       - uses: actions/upload-artifact@v4
         with:
-          name: poddo-${{ matrix.target }}
+          name: podly-${{ matrix.target }}
           path: ${{ steps.pkg.outputs.archive }}
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [checks, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
       - name: Generate checksums and publish release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd dist
           sha256sum *.tar.gz > SHA256SUMS.txt
+          if [ -f ../CHANGELOG.md ]; then
+            awk -v tag="$GITHUB_REF_NAME" '
+              /^## / { if (found) exit; found = ($2 == tag); next }
+              found { print }
+            ' ../CHANGELOG.md > notes.md
+          else
+            : > notes.md
+          fi
+          if grep -q '[^[:space:]]' notes.md; then
+            notes=(--notes-file notes.md)
+          else
+            echo "::warning::No changelog entry for $GITHUB_REF_NAME. Using generated notes."
+            notes=(--generate-notes)
+          fi
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
-            --generate-notes \
+            "${notes[@]}" \
             *.tar.gz SHA256SUMS.txt

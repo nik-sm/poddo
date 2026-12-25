@@ -1,0 +1,62 @@
+# Only inside the isolated VM network. No guest has an external route.
+serve() {
+    echo "mounting $2 on server"
+    mount -t "$2" /dev/vda /export || { dmesg | tail; return 1; }
+    echo "mounted $2"
+    chown probe /export || return 1
+    grep /export /proc/mounts
+    case "$1" in
+        nfs)
+            exportfs -ra && rpc.mountd -N 3 && rpc.nfsd -N 3 -G 10 -L 10 4 && exportfs -v ;;
+        sshfs)
+            /sbin/sshd -e -f /etc/sshd_config ;;
+        *) return 1 ;;
+    esac
+}
+
+connect() {
+    host="10.0.$node.1"
+    case "$1" in
+        nfs) mount.nfs "$host":/ /mnt -o vers=4.2,proto=tcp,retry=0 ;;
+        sshfs)
+            sshfs "probe@$host:/export" /mnt -o allow_other,default_permissions,reconnect,IdentityFile=/etc/client,UserKnownHostsFile=/etc/hosts.ssh,StrictHostKeyChecking=yes,ServerAliveInterval=5,ServerAliveCountMax=3 ;;
+        *) return 1 ;;
+    esac && grep /mnt /proc/mounts && su probe -c id
+}
+
+# Redirect only B's incoming packets through a delayed queue. The queue
+# belongs to the server and survives abrupt death of the sending machine.
+delay_b() {
+    ip link set ifb0 up &&
+    /sbin/tc qdisc add dev eth1 ingress &&
+    /sbin/tc filter add dev eth1 ingress matchall action mirred egress redirect dev ifb0 &&
+    /sbin/tc qdisc add dev ifb0 root netem delay 3000ms
+}
+
+# Use the server's record for client B. Reaching the nominal lease time
+# can leave Linux nfsd retaining courtesy state until explicitly evicted.
+client_b() {
+    grep -l '^address: "10\.0\.2\.2:' /proc/fs/nfsd/clients/*/info
+}
+
+expire_b() {
+    info=$(client_b) || return 1
+    test -f "$info" && grep -q '^status: confirmed' "$info" || return 1
+    old=$(head -n 1 "$info")
+    echo "$old"
+    while test -f "$info"; do
+        if grep -q '^status: courtesy' "$info"; then
+            cat "$info"
+            echo expire >"${info%/*}/ctl" || return 1
+            break
+        fi
+        sleep 0.25
+    done
+    test ! -e "$info"
+}
+
+new_client() {
+    info=$(client_b) || return 1
+    test -f "$info" && grep -q '^status: confirmed' "$info" &&
+        test "$(head -n 1 "$info")" != "$old" && head -n 1 "$info"
+}

@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # A release runs all of this first.
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -23,9 +27,9 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup toolchain install nightly --profile minimal --component rustfmt
       - name: Check formatting
-        run: cargo +nightly fmt --check
+        run: cargo +nightly fmt --all --check
       - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -33,19 +37,70 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test --locked --workspace
+      - name: Check share probe failure cases
+        run: cargo test --locked -p podly-db --example share_probe
+      - name: Run Podly Tasks example
+        if: runner.os == 'Linux'
+        run: cargo run --locked --example podly_tasks
+      - name: Verify standalone Cargo packages
+        if: runner.os == 'Linux'
+        run: |
+          cargo package --locked --workspace
+      - name: Check Linux descendant cleanup
+        if: runner.os == 'Linux'
+        run: timeout 60 ./verification/check-descendants.sh
+      - name: Build the static binary and watch the demo with it
+        if: runner.os == 'Linux'
+        run: |
+          target="$(uname -m)-unknown-linux-musl"
+          rustup target add "$target"
+          cargo build --locked --target "$target"
+          export PODLY_BIN="$PWD/target/$target/debug/podly"
+          (sleep 12; printf q) | timeout 60 script -qec 'stty cols 120 rows 40; bash examples/demo.sh' demo.txt
+          grep -q 'train-seed-7 .*running' <(sed 's/\x1b\[[0-9;]*m//g' demo.txt)
+
+  protocols:
+    name: Pinned TLC protocol checks and controls
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run finite model checks
+        shell: bash
+        run: timeout 780 ./verification/check.sh 2>&1 | tee tlc.log
+      - name: Retain failed checks and counterexamples
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlc-traces
+          path: tlc.log
 
   podman:
     name: Sandbox isolation (rootless Podman)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Check rootless Podman
         run: podman info
-      - name: Run sandbox integration test
-        run: cargo test --locked --test podman -- --ignored
+      - name: Build base image and run sandbox isolation test
+        run: cargo test --locked --test podman sandbox_isolation -- --ignored
+      - name: Verify mailbox identity across sandbox re-entry
+        run: cargo test --locked --test podman retargeted_mailbox_requires_restart -- --ignored
+      - name: Check that a job cannot reach the mailbox or other processes
+        run: cargo test --locked --test task_isolation -- --include-ignored
+      - name: Check worker launch, cancellation and slow cleanup
+        run: timeout 240 python3 verification/check-registration.py
+      - name: Check storage, draining, batches and image volumes
+        run: |
+          timeout 210 ./verification/check-worker-storage.sh
+          timeout 210 ./verification/check-drain.sh
+          timeout 210 python3 verification/check-batch.py
+          timeout 210 ./verification/check-image-volume.sh
+      - name: Check local worker recovery after forced termination
+        run: PODLY_PROBE_ROOT="$RUNNER_TEMP" timeout 240 ./verification/check-recovery.sh

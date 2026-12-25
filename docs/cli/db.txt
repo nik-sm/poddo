@@ -1,0 +1,17 @@
+DB_DIR is the directory for one transactional key-value map.
+Use a new or empty directory on a filesystem with exclusive hard links.
+
+  podly db init ~/podly-example
+  podly db put ~/podly-example apples 12
+  podly db list ~/podly-example --values
+  podly db put ~/podly-example oranges 8 --attempt delivery-42
+  podly db resolve ~/podly-example delivery-42
+
+Writes save a plaintext file in attempts/ and print its name. Use --attempt
+to choose the name yourself. Resolve checks the outcome of an attempt.
+Only --retry sends it again. Use put --stdin or transaction for sensitive data.
+
+Reads may not return the latest revision. Check validates only the visible records.
+Exit codes: 0 success, 1 data or I/O error, 2 usage, 3 absent key,
+4 conflict, 5 unknown, 6 version mismatch. After exit code 1, a write may still
+have been committed. Check it with resolve.
