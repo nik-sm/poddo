@@ -1,4 +1,4 @@
-# A project allowlist replaces the global one. Edits apply on the next poddo entry.
+# A project allowlist replaces the global one. Edits apply on the next podly entry.
 #
 #   example.com       exactly example.com
 #   .example.com      example.com and all its subdomains

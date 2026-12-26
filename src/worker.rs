@@ -1,35 +1,39 @@
+mod delivery;
+mod leftovers;
+mod nested;
+pub(crate) mod supervisor;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Child,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
-use walkdir::WalkDir;
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     mailbox::{
-        Mailbox, NodeStatus, RuntimeInfo, TaskResources, TaskResult, TaskSpec, TaskStatus, TaskTimeouts,
-        TerminalStatus, atomic_write_json, copy_path_recursive, cpu_node_can_claim_now, ensure_within_root,
-        generate_instance_id, join_u32, node_can_claim_now, node_matches_static, now_utc_rfc3339, read_json,
-        validate_task_spec,
+        Mailbox, NodeStatus, RuntimeInfo, TaskResources, TaskResult, TaskSpec, TaskStatus, TerminalStatus,
+        drain_target, effective_node_state, generate_instance_id, join_u32, now_utc_rfc3339, should_claim,
     },
-    runner::{ArgList, Podman, load_1m, mem_gb, statvfs_free_gb},
+    runner::{Podman, statvfs_free_gb},
+    scheduler::{Claim, Publication, Registration, Request, State, Verdict},
 };
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
+    pub instance_prefix: Option<String>,
+    /// Where a registered worker runs. None for a private unsandboxed test.
+    pub binding: Option<String>,
     pub node: String,
     pub mailbox: PathBuf,
     pub scratch: PathBuf,
@@ -41,21 +45,27 @@ pub struct WorkerConfig {
     pub gpu_model: Option<String>,
     pub tags: Vec<String>,
     pub poll_interval: Duration,
+    /// Finish the running tasks, take no new ones, then stop.
+    pub drain: Arc<AtomicBool>,
     pub heartbeat_interval: Duration,
     pub status_interval: Duration,
     pub sigkill_grace: Duration,
-    pub takeover_wait: Duration,
-    pub force_takeover: bool,
+    pub descendant_grace: Duration,
+    pub supervisor_exe: PathBuf,
+    /// A simulated Podman runner has no rootless engine namespace.
+    pub simulated_engine: bool,
 }
 
 impl WorkerConfig {
-    pub(crate) fn resource_summary(&self) -> String {
+    fn resource_summary(&self) -> String {
         let Self { cpus, ram_gb, gpu_ids, tags, .. } = self;
         format!("cpus={cpus}, ram={ram_gb}G, gpus={}, tags=[{}]", gpu_ids.len(), tags.join(","))
     }
 
     pub fn with_defaults(node: String, mailbox: PathBuf, scratch: PathBuf) -> Self {
         Self {
+            instance_prefix: None,
+            binding: None,
             node,
             mailbox,
             scratch,
@@ -67,40 +77,31 @@ impl WorkerConfig {
             gpu_model: None,
             tags: Vec::new(),
             poll_interval: Duration::from_secs(1),
-            heartbeat_interval: Duration::from_secs(15),
+            drain: Arc::default(),
+            heartbeat_interval: Duration::from_secs(2),
             status_interval: Duration::from_secs(15),
             sigkill_grace: Duration::from_secs(15),
-            takeover_wait: Duration::from_secs(18),
-            force_takeover: false,
+            descendant_grace: Duration::from_secs(30),
+            supervisor_exe: PathBuf::from("/proc/self/exe"),
+            simulated_engine: false,
         }
-    }
-}
-
-fn cleanup_nested_containers(runner: &dyn Podman, task_id: &str) {
-    if !runner.available() {
-        return;
-    }
-    let filter = format!("label=poddo.task={task_id}");
-    let Ok(out) = runner.output_with_timeout(&["ps", "-aq", "--filter", &filter], Duration::from_secs(30)) else {
-        return;
-    };
-    if !out.success() {
-        return;
-    }
-    let ids = out.nonempty_lines();
-    if !ids.is_empty() {
-        let mut args = ArgList::new();
-        args.extend_str(["rm", "-f"]).extend_str(ids);
-        let _ = runner.output_with_timeout(&args.refs(), Duration::from_secs(30));
     }
 }
 
 struct WorkerState {
     cfg: Arc<WorkerConfig>,
+    nested: Option<Arc<nested::Runtime>>,
     instance_id: String,
     heartbeat_seq: u64,
+    usage: crate::usage::Sampler,
+    leftovers: leftovers::Sweeper,
+    draining: bool,
+    data_lost: bool,
     active: BTreeMap<String, (TaskResources, Vec<u32>)>,
-    spec_cache: BTreeMap<String, Option<TaskSpec>>,
+}
+
+pub(crate) fn scratch_available(cap: Option<u64>, live: u64, reserved: u64) -> u64 {
+    cap.unwrap_or(live).saturating_sub(reserved).min(live)
 }
 
 impl WorkerState {
@@ -116,10 +117,6 @@ impl WorkerState {
             }
         }
         let live_free = statvfs_free_gb(&self.cfg.scratch).unwrap_or(0);
-        let scratch_free_gb = match self.cfg.scratch_gb {
-            Some(cap) => live_free.min(cap.saturating_sub(used_disk)),
-            None => live_free.saturating_sub(used_disk),
-        };
         NodeStatus {
             node: self.cfg.node.clone(),
             instance_id: self.instance_id.clone(),
@@ -131,56 +128,109 @@ impl WorkerState {
             cpus_free: self.cfg.cpus.saturating_sub(used_cpus),
             ram_gb_total: self.cfg.ram_gb,
             ram_gb_free: self.cfg.ram_gb.saturating_sub(used_ram),
-            ram_gb_avail_live: mem_gb().1,
             gpus_total: u32::try_from(self.cfg.gpu_ids.len()).unwrap_or(u32::MAX),
             gpus_free: free_gpus.into_iter().collect(),
             gpu_model: self.cfg.gpu_model.clone(),
             scratch_total_gb: self.cfg.scratch_gb,
-            scratch_free_gb,
-            load_1m: load_1m(),
+            scratch_free_gb: scratch_available(self.cfg.scratch_gb, live_free, used_disk),
+            reclaimable_bytes: self.leftovers.bytes(),
             exclusive_task: self.active.iter().find(|(_, (r, _))| r.exclusive).map(|(id, _)| id.clone()),
+            shared_data: self.cfg.shared_data.is_some(),
+            nested_podman: self.nested.is_some(),
+            nested_podman_blocked: self.nested.as_ref().is_some_and(|runtime| runtime.blocked()),
+            nested_podman_task: self.active.iter().find(|(_, (r, _))| r.nested_podman).map(|(id, _)| id.clone()),
+            data_lost: self.data_lost,
+            draining: self.draining && state == "online",
             running_tasks: self.active.keys().cloned().collect(),
+            ..NodeStatus::default()
         }
     }
 
     fn publish(&mut self, mailbox: &Mailbox, state: &str) -> Result<()> {
         self.heartbeat_seq += 1;
-        mailbox.write_node_status(&self.build_status(state))
+        let mut status = self.build_status(state);
+        self.usage.sample(&mut status, &self.cfg.gpu_ids, &self.active);
+        mailbox.write_node_status(&status)?;
+        // Only charts need this.
+        let _ = mailbox.write_load(&self.instance_id, self.usage.history());
+        Ok(())
     }
 }
 
-fn check_duplicate_worker(
-    mailbox: &Mailbox,
-    cfg: &WorkerConfig,
-    instance_id: &str,
-    stop_flag: &AtomicBool,
-) -> Result<()> {
-    if cfg.force_takeover {
-        return Ok(());
-    }
-    let Some(existing) = mailbox.read_node_status(&cfg.node)? else {
-        return Ok(());
-    };
-    if existing.state != "online" || existing.instance_id == instance_id {
-        return Ok(());
-    }
-    let first_seq = existing.heartbeat_seq;
-    let deadline = Instant::now() + cfg.takeover_wait;
-    while Instant::now() < deadline && !stop_flag.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(250).min(cfg.poll_interval));
-        match mailbox.read_node_status(&cfg.node)? {
-            Some(cur) if cur.state == "online" && cur.heartbeat_seq != first_seq => {
-                bail!(
-                    "worker `{}` is already active (instance {}); stop it first or pass --force",
-                    cfg.node,
-                    cur.instance_id
-                );
-            }
-            Some(cur) if cur.state == "online" => {}
-            _ => break,
+/// Locked in the scratch folder for as long as its worker lives.
+pub(crate) const SCRATCH_LOCK: &str = ".worker.lock";
+
+impl WorkerConfig {
+    pub(crate) fn registration(
+        &self,
+        execution: String,
+        binding: String,
+        after: Option<String>,
+        nested: bool,
+    ) -> Registration {
+        Registration {
+            name: self.node.clone(),
+            execution,
+            binding,
+            after,
+            cpus: self.cpus,
+            ram_gb: self.ram_gb,
+            scratch_gb: self.scratch_gb,
+            devices: self.gpu_ids.iter().copied().collect(),
+            tags: self.tags.iter().cloned().collect(),
+            data: self.shared_data.is_some(),
+            nested,
         }
     }
-    Ok(())
+
+    fn check_resources(&self) -> Result<()> {
+        if let Some(data) = &self.shared_data {
+            ensure!(data.is_dir(), "data mount unavailable");
+        }
+        Ok(())
+    }
+
+    fn join(&self, mb: &Mailbox, execution: &str, nested: bool, stop: &AtomicBool) -> Result<bool> {
+        let Some(binding) = &self.binding else {
+            // Private test harness only. Nobody can prove that the last one died.
+            mb.ensure_layout()?;
+            let after = mb.last_worker(&self.node)?.map(|w| w.registration.execution);
+            let grant = self.registration(execution.into(), generate_instance_id()?, after, nested);
+            ensure!(mb.decide(&Request::Register(grant))? == Verdict::Recorded, "worker name reserved");
+            return Ok(true);
+        };
+        let mut reported = false;
+        while !stop.load(Ordering::Acquire) {
+            // An earlier try can still win after an error. Then this finds it.
+            let step = mb.last_worker(&self.node).and_then(|last| {
+                if let Some(w) = &last
+                    && w.registration.execution == execution
+                {
+                    return Ok(Some(!w.retired && !w.stopped));
+                }
+                if last.as_ref().is_some_and(|w| !w.retired) {
+                    return Ok(Some(false));
+                }
+                let after = last.map(|w| w.registration.execution);
+                let own = self.registration(execution.into(), binding.clone(), after, nested);
+                mb.decide(&Request::Register(own)).map(|_| None)
+            });
+            match step {
+                Ok(Some(joined)) => {
+                    ensure!(joined, "the name `{}` belongs to another worker", self.node);
+                    return Ok(true);
+                }
+                Ok(None) => continue,
+                Err(e) if !reported => {
+                    eprintln!("podly worker: cannot register yet, retrying: {e:#}");
+                    reported = true;
+                }
+                Err(_) => {}
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        Ok(false)
+    }
 }
 
 pub fn run_worker(
@@ -188,81 +238,198 @@ pub fn run_worker(
     nested_runner: Option<Arc<dyn Podman>>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<()> {
-    // Tasks change cwd, so TMPDIR and cached data symlinks need an absolute scratch root.
     cfg.scratch = std::path::absolute(&cfg.scratch)?;
     let mailbox = Mailbox::new(&cfg.mailbox);
-    mailbox.ensure_layout()?;
-    for sub in ["work", "cache/.locks", "artifacts"] {
-        fs::create_dir_all(cfg.scratch.join(sub))?;
+    let registered = cfg.instance_prefix.is_some();
+    let instance_id = format!("{}{}", cfg.instance_prefix.take().unwrap_or_default(), generate_instance_id()?);
+    if stop_flag.load(Ordering::Acquire) {
+        return Ok(());
     }
-
-    let instance_id = generate_instance_id();
-    check_duplicate_worker(&mailbox, &cfg, &instance_id, &stop_flag)?;
-    recover_orphaned_tasks(&mailbox, &cfg.node, &instance_id)?;
-
+    // Released by the kernel when this process ends, however it ends.
+    let _scratch = if cfg.binding.is_some() {
+        let file = File::options().create(true).truncate(false).write(true).open(cfg.scratch.join(SCRATCH_LOCK))?;
+        file.try_lock().context("another worker still uses this scratch folder")?;
+        // An intact mounted podly can still start with a damaged image layer
+        // after a power loss. Check the task interpreter before registering.
+        let status = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", "exit 0"])
+            .env_remove("BASH_ENV")
+            .status()
+            .context("cannot run bash in the worker image. Check or rebuild the image")?;
+        ensure!(status.success(), "bash startup failed in the worker image ({status})");
+        Some(file)
+    } else {
+        None
+    };
+    let nested_runner = nested_runner.filter(|r| registered && r.available());
+    if !cfg.join(&mailbox, &instance_id, nested_runner.is_some(), &stop_flag)? {
+        return Ok(());
+    }
+    crate::mailbox::check_scratch(&cfg.scratch)?;
+    cfg.check_resources()?;
+    fs::create_dir_all(cfg.scratch.join("work"))?;
+    let work =
+        if cfg.binding.is_some() { cfg.scratch.join("work").join(&instance_id) } else { cfg.scratch.join("work") };
+    if cfg.binding.is_some() {
+        leftovers::adopt(&cfg.scratch);
+        fs::create_dir(&work)?;
+    }
+    let logs = leftovers::logs(&cfg.scratch, &instance_id);
+    fs::create_dir(&logs)?;
+    let nested = nested_runner.and_then(|runner| match nested::Runtime::open(runner) {
+        Ok(runtime) => Some(Arc::new(runtime)),
+        Err(error) => {
+            eprintln!("podly worker: nested Podman unavailable: {error:#}");
+            None
+        }
+    });
     let mut st = WorkerState {
         cfg: Arc::new(cfg),
+        nested,
         instance_id,
         heartbeat_seq: 0,
+        usage: Default::default(),
+        leftovers: Default::default(),
+        draining: false,
+        data_lost: false,
         active: BTreeMap::new(),
-        spec_cache: BTreeMap::new(),
     };
     let (done_tx, done_rx) = mpsc::channel::<String>();
-    st.publish(&mailbox, "online")?;
+    let drain = st.cfg.drain.clone();
+    let phase = || match () {
+        () if stop_flag.load(Ordering::Relaxed) => "stopping",
+        () if drain.load(Ordering::Relaxed) => "draining",
+        () => "online",
+    };
+    let mut announced = false;
+    let mut queue = Vec::new();
+    // What each queued job needs. Its files are read only when it is claimed.
+    let mut needs = BTreeMap::<String, TaskSpec>::new();
+    // Initial heartbeat failure after acquiring the reservation is a
+    // connectivity failure too. Preserve this execution and wait for access.
+    while !stop_flag.load(Ordering::Relaxed) && st.publish(&mailbox, "online").is_err() {
+        thread::sleep(st.cfg.heartbeat_interval);
+    }
+    // A pause or lost mount must not transfer authority.
     let mut last_hb = Instant::now();
-    eprintln!("poddo worker `{}` online ({})", st.cfg.node, st.cfg.resource_summary());
+    eprintln!("podly worker `{}` online ({})", st.cfg.node, st.cfg.resource_summary());
 
     while !stop_flag.load(Ordering::Relaxed) {
         let mut state_changed = false;
         while let Ok(task_id) = done_rx.try_recv() {
             state_changed |= st.active.remove(&task_id).is_some();
         }
-
-        let queued_ids = mailbox.list_queued_ids();
-        // Mailbox IDs are sorted. Retain cached specs only while still queued.
-        st.spec_cache.retain(|id, _| queued_ids.binary_search(id).is_ok());
-        for id in &queued_ids {
-            st.spec_cache.entry(id.clone()).or_insert_with(|| {
-                read_json::<TaskSpec>(&mailbox.queued_task_dir(id).join("task.json"))
-                    .ok()
-                    .filter(|s| validate_task_spec(s).is_ok())
-            });
+        let leaving = drain.load(Ordering::Relaxed);
+        if leaving && st.active.is_empty() {
+            break;
+        }
+        if leaving && !announced {
+            eprintln!("podly worker: draining. Takes no new jobs and stops after {} running", st.active.len());
+            state_changed = true;
+            announced = true;
         }
 
-        let mut cur = st.build_status("online");
-        let cluster_nodes =
-            if cur.gpus_total > 0 && !queued_ids.is_empty() { mailbox.list_nodes() } else { Vec::new() };
-        let exclusive_waiting =
-            st.spec_cache.values().flatten().any(|s| s.resources.exclusive && node_matches_static(&cur, s).is_ok());
-
-        for id in queued_ids {
-            let Some(Some(spec)) = st.spec_cache.get(&id) else {
-                continue;
-            };
-            if (exclusive_waiting && !spec.resources.exclusive) || !node_can_claim_now(&cur, spec) {
-                continue;
-            }
-            // Prefer CPU-only nodes for untargeted 0-GPU jobs; spill onto GPU nodes when busy.
-            if cur.gpus_total > 0
-                && spec.target_node.is_none()
-                && spec.resources.gpus == 0
-                && cpu_node_can_claim_now(&cluster_nodes, spec)
-            {
-                continue;
-            }
-            let claimed = match mailbox.try_claim(&id) {
-                Ok(claimed) => claimed,
-                Err(e) => {
-                    eprintln!("poddo worker: claim error for {id}: {e}");
-                    continue;
+        if leaving {
+            queue.clear();
+        } else if let Ok(ids) = mailbox.list_queued_ids() {
+            // After an error the last known queue stays. Every claim is checked anyway.
+            queue = ids;
+            let queued: BTreeSet<&String> = queue.iter().collect();
+            needs.retain(|id, _| queued.contains(id));
+            let _ = mailbox.view(|s| {
+                for id in &queue {
+                    if !needs.contains_key(id)
+                        && let Some(task) = s.tasks().get(id)
+                    {
+                        needs.insert(id.clone(), TaskSpec::requirements(&task.submission));
+                    }
                 }
+            });
+        }
+        // Somebody declared this worker dead, for example with `podly worker
+        // stop --gone`. Its jobs count as crashed, so stop them and leave.
+        if mailbox.given_up(&st.instance_id, st.cfg.poll_interval) {
+            eprintln!("podly worker: `{}` was given up as dead, so it stops now", st.cfg.node);
+            stop_flag.store(true, Ordering::Release);
+            break;
+        }
+        let lost = st.cfg.check_resources().err();
+        if st.data_lost != lost.is_some() {
+            let text = lost.as_ref().map_or("data mount is back".into(), |e| format!("{e}, starting no jobs"));
+            eprintln!("podly worker: {text}");
+            st.data_lost = lost.is_some();
+            state_changed = true;
+        }
+
+        let exclusive = |id: &String| needs.get(id).filter(|s| s.resources.exclusive);
+        let mut online =
+            if (!st.cfg.gpu_ids.is_empty() && !queue.is_empty()) || queue.iter().any(|id| exclusive(id).is_some()) {
+                mailbox.list_nodes()
+            } else {
+                Vec::new()
             };
-            let Some(Some(spec)) = st.spec_cache.remove(&id) else { continue };
+        online.retain(|n| effective_node_state(n) == "online");
+        // Keep this machine free for an exclusive job, but only from jobs behind it.
+        let reserved = queue
+            .iter()
+            .position(|id| exclusive(id).is_some_and(|s| drain_target(&online, s) == Some(st.cfg.node.as_str())));
+        let was_draining = st.draining;
+        st.draining = false;
+        let mut cur = st.build_status("online");
+        for (place, id) in queue.iter().enumerate() {
+            st.draining = reserved.is_some_and(|r| place >= r);
+            cur.draining = st.draining;
+            if stop_flag.load(Ordering::Relaxed) || drain.load(Ordering::Relaxed) {
+                break;
+            }
+            if !needs.get(id).is_some_and(|need| should_claim(&cur, &online, need)) {
+                continue;
+            }
+            // A shared mount can show a job before its files.
+            let Ok(Some(spec)) = mailbox.read_task_spec(id) else { continue };
+            let Ok(Some(task)) = mailbox.task(id) else { continue };
+            let claimed_utc = now_utc_rfc3339();
+            let claim = Claim {
+                id: task.submission.id,
+                execution: st.instance_id.clone(),
+                nonce: format!("{}@{claimed_utc}", generate_instance_id()?),
+            };
+            let decision = Request::Claim(claim.clone());
+            let start = Instant::now();
+            let (mut reported, mut sent) = (false, false);
+            let claimed = loop {
+                let outcome = mailbox.decide_checked(&decision, &mut sent, || {
+                    !stop_flag.load(Ordering::Acquire)
+                        && !drain.load(Ordering::Acquire)
+                        && st.cfg.check_resources().is_ok()
+                        && should_claim(&st.build_status("online"), &online, &spec)
+                        && (!spec.resources.nested_podman || st.nested.as_ref().is_some_and(|n| n.preflight().is_ok()))
+                });
+                match outcome {
+                    Ok(Verdict::Recorded) => break true,
+                    Ok(_) => break false,
+                    Err(e) if !reported => {
+                        eprintln!("podly worker: claim for {id} unresolved, retrying: {e:#}");
+                        reported = true;
+                    }
+                    _ => {}
+                }
+                thread::sleep(st.cfg.poll_interval);
+            };
             if !claimed {
                 continue;
             }
-            let requested = usize::try_from(spec.resources.gpus).unwrap_or(usize::MAX);
-            let gpus: Vec<_> = cur.gpus_free.into_iter().take(requested).collect();
+            needs.remove(id);
+            let gpus = loop {
+                if let Ok(Some(t)) = mailbox.task(id)
+                    && t.claim.as_ref() == Some(&claim)
+                {
+                    ensure!(t.result.is_none(), "claim already closed");
+                    break t.devices.into_iter().collect::<Vec<_>>();
+                }
+                thread::sleep(st.cfg.poll_interval);
+            };
+            let scratch_available = st.build_status("online").scratch_free_gb >= spec.resources.disk_gb;
             st.active.insert(id.clone(), (spec.resources.clone(), gpus.clone()));
             cur = st.build_status("online");
             state_changed = true;
@@ -271,228 +438,147 @@ pub fn run_worker(
                 task_id: id.clone(),
                 node: st.cfg.node.clone(),
                 instance_id: st.instance_id.clone(),
-                heartbeat_seq: 1,
+                started_utc: claimed_utc,
                 gpus_assigned: gpus,
                 ..TaskStatus::default()
             };
-            let task_dir = mailbox.task_dir(&id);
+            let selection = generate_instance_id()?;
+            let task_dir = mailbox.root().join("delivery").join(&selection);
             let task = TaskRun {
                 mailbox: mailbox.clone(),
                 cfg: st.cfg.clone(),
+                nested: if spec.resources.nested_podman { st.nested.clone() } else { None },
                 spec,
-                nested_runner: nested_runner.clone(),
-                stdout: task_dir.join("stdout.log"),
-                stderr: task_dir.join("stderr.log"),
-                work_dir: st.cfg.scratch.join("work").join(&id),
+                stop: stop_flag.clone(),
+                stdout: logs.join(format!("{id}.stdout")),
+                stderr: logs.join(format!("{id}.stderr")),
+                selection,
+                claim,
+                started: false,
+                scratch_available,
+                work_dir: work.join(id),
                 task_dir,
                 status,
             };
-            let tx = done_tx.clone();
+            let (tx, id) = (done_tx.clone(), id.clone());
             thread::spawn(move || {
-                task.execute();
+                if let Err(error) = task.execute(start) {
+                    // Retain this task in active. Even shutdown must leave the
+                    // execution reserved if the supervisor lost its evidence.
+                    eprintln!("podly worker: cleanup unconfirmed for {id}: {error:#}. Keeping its reservation.");
+                    return;
+                }
                 let _ = tx.send(id);
             });
         }
 
+        st.leftovers.poll(&mailbox, &st.cfg.scratch, st.cfg.status_interval);
+        st.draining = reserved.and_then(|r| queue.get(r)).is_some_and(|id| needs.contains_key(id));
+        state_changed |= st.draining != was_draining;
         if state_changed || last_hb.elapsed() >= st.cfg.heartbeat_interval {
-            let _ = st.publish(&mailbox, "online");
+            let _ = st.publish(&mailbox, phase());
             last_hb = Instant::now();
         }
         thread::sleep(st.cfg.poll_interval);
     }
 
-    let drain_deadline = Instant::now() + Duration::from_secs(5);
-    while !st.active.is_empty() && Instant::now() < drain_deadline {
-        if let Ok(task_id) = done_rx.recv_timeout(Duration::from_millis(100)) {
-            st.active.remove(&task_id);
+    // Each task observes the stop flag and reaps its child before reporting completion.
+    let _ = st.publish(&mailbox, "stopping");
+    let stop = Request::Stop(st.instance_id.clone());
+    while !matches!(mailbox.decide(&stop), Ok(Verdict::Recorded | Verdict::Excluded)) {
+        thread::sleep(st.cfg.poll_interval);
+    }
+    drop(done_tx);
+    while !st.active.is_empty() {
+        match done_rx.recv_timeout(st.cfg.heartbeat_interval) {
+            Ok(id) => {
+                st.active.remove(&id);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = st.publish(&mailbox, phase());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("job completion unknown. Keeping execution {}", st.instance_id);
+            }
         }
     }
-    let _ = st.publish(&mailbox, "offline");
-    eprintln!("poddo worker `{}` offline", st.cfg.node);
+    st.publish(&mailbox, "offline")?;
+    // Only a later command on this machine can tell that this process ended.
+    let _ = fs::remove_dir(logs);
+    eprintln!("podly worker `{}` offline", st.cfg.node);
     Ok(())
 }
 
-pub fn recover_orphaned_tasks(mailbox: &Mailbox, node: &str, new_instance_id: &str) -> Result<usize> {
-    let mut recovered = 0;
-    for id in mailbox.list_task_ids() {
-        if mailbox.read_task_result(&id)?.is_some() {
-            continue;
-        }
-        let Some(st) = mailbox.read_task_status(&id)? else {
-            continue;
-        };
-        if st.node == node && st.instance_id != new_instance_id {
-            let spec = mailbox.read_task_spec(&id)?;
-            let name = spec.as_ref().map_or_else(|| id.clone(), |s| s.name.clone());
-            let submitted_utc = spec.as_ref().map_or_else(|| st.started_utc.clone(), |s| s.submitted_utc.clone());
-            let result = TaskResult {
-                submitted_utc,
-                started_utc: st.started_utc,
-                error: Some(format!(
-                    "worker `{node}` restarted; previous instance {} died before task completed",
-                    st.instance_id
-                )),
-                wall_sec: st.elapsed_sec,
-                gpus_assigned: st.gpus_assigned,
-                stdout_tail: st.stdout_tail,
-                stderr_tail: st.stderr_tail,
-                ..TaskResult::new(id, name, node.into(), TerminalStatus::WorkerCrashed)
-            };
-            mailbox.write_task_result(&result)?;
-            recovered += 1;
-        }
-    }
-    Ok(recovered)
+/// The last 64 KB of a log.
+fn read_tail(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(64 * 1024)))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-struct CacheMeta {
-    source_size: u64,
-    source_mtime_sec: u64,
-}
-
-fn tree_size_and_mtime(path: &Path) -> Result<CacheMeta> {
-    let (mut total, mut latest) = (0u64, 0u64);
-    for entry in WalkDir::new(path).follow_links(true) {
-        let meta = entry?.metadata()?;
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-        latest = latest.max(mtime);
-        if meta.is_file() {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    Ok(CacheMeta { source_size: total, source_mtime_sec: latest })
-}
-
-fn set_mode_recursive(path: &Path, writable: bool) {
-    for entry in WalkDir::new(path).contents_first(!writable).into_iter().flatten() {
-        if entry.file_type().is_symlink() {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            let cur = meta.permissions().mode();
-            let next = if writable { cur | if meta.is_dir() { 0o700 } else { 0o600 } } else { cur & !0o222 };
-            let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(next));
-        }
-    }
-}
-
-fn remove_path_force(path: &Path) {
-    if path.exists() {
-        set_mode_recursive(path, true);
-        let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-    }
-}
-
-fn stage_shared_data_item(shared_root: &Path, cache_root: &Path, work_data_dir: &Path, rel: &str) -> Result<()> {
-    let clean_rel = rel.trim_end_matches('/');
-    let link_path = work_data_dir.join(clean_rel);
-    if link_path.exists() {
-        return Ok(());
-    }
-    let src = shared_root.join(clean_rel);
-    if !src.exists() {
-        bail!("shared_data entry `{rel}` not found under {}", shared_root.display());
-    }
-    let source = tree_size_and_mtime(&src).with_context(|| format!("inspect shared_data {}", src.display()))?;
-
-    let slot_key = format!("{:08x}", crc32fast::hash(clean_rel.as_bytes()));
-    let lock_dir = cache_root.join(".locks");
-    fs::create_dir_all(&lock_dir)?;
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_dir.join(format!("{slot_key}.lock")))?;
-    lock_file.lock().context("acquire local cache lock")?;
-
-    let slot_dir = cache_root.join("entries").join(&slot_key);
-    let payload_dir = slot_dir.join("payload");
-    let base_name = Path::new(clean_rel).file_name().and_then(|s| s.to_str()).unwrap_or("data");
-    let dst = payload_dir.join(base_name);
-    let meta_path = slot_dir.join("meta.json");
-    if !dst.exists() || read_json::<CacheMeta>(&meta_path).ok().as_ref() != Some(&source) {
-        let free_gb = statvfs_free_gb(cache_root).unwrap_or(0);
-        let need_gb = source.source_size / (1024 * 1024 * 1024);
-        if free_gb < need_gb.saturating_add(1) {
-            bail!("insufficient local scratch free space ({free_gb} GB) to cache `{rel}` ({need_gb} GB)");
-        }
-        fs::create_dir_all(&payload_dir)?;
-        let tmp = payload_dir.join(format!(".tmp-{base_name}-{}", std::process::id()));
-        remove_path_force(&tmp);
-        copy_path_recursive(&src, &tmp)?;
-        set_mode_recursive(&tmp, false);
-        remove_path_force(&dst);
-        fs::rename(&tmp, &dst)?;
-        atomic_write_json(&meta_path, &source)?;
-    }
-    drop(lock_file);
-
-    if let Some(parent) = link_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    std::os::unix::fs::symlink(&dst, &link_path)?;
-    Ok(())
+fn is_full(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), StorageFull | QuotaExceeded))
 }
 
 fn read_tail_lines(path: &Path, max_lines: usize) -> String {
-    const TAIL_READ_BYTES: u64 = 64 * 1024;
-    let Ok(mut f) = File::open(path) else {
-        return String::new();
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > TAIL_READ_BYTES {
-        let _ = f.seek(SeekFrom::Start(len - TAIL_READ_BYTES));
-    }
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
-        return String::new();
-    }
+    let buf = read_tail(path).unwrap_or_default();
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<&str> = text.lines().rev().take(max_lines).collect();
     lines.reverse();
     lines.join("\n")
 }
 
-fn file_activity(path: &Path) -> (u64, Option<SystemTime>) {
-    fs::metadata(path).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None))
-}
-
-fn newest_mtime(path: &Path) -> Option<SystemTime> {
-    WalkDir::new(path).into_iter().flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max()
-}
-
-#[allow(unsafe_code)]
-fn kill_process_group(child: &mut Child, grace: Duration) {
-    let Ok(pgid) = libc::pid_t::try_from(child.id()).map(|p| -p) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
-    };
-    unsafe { libc::kill(pgid, libc::SIGTERM) };
-    let mut reaped = false;
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        if !reaped && matches!(child.try_wait(), Ok(Some(_))) {
-            reaped = true;
-        }
-        if reaped && unsafe { libc::kill(pgid, 0) } != 0 {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
+/// Delete a job's folder, including directories that it left read-only.
+fn remove_workspace(work: &Path) -> std::io::Result<()> {
+    let first = fs::remove_dir_all(work);
+    if !first.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+        return first;
     }
-    unsafe { libc::kill(pgid, libc::SIGKILL) };
-    if !reaped {
-        let _ = child.wait();
+    let mut pending = vec![work.to_owned()];
+    while let Some(dir) = pending.pop() {
+        // Never follow a link out of the folder.
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        for entry in fs::read_dir(dir)? {
+            pending.push(entry?.path());
+        }
+    }
+    fs::remove_dir_all(work)
+}
+
+fn exit_message(code: Option<i32>, signal: Option<i32>) -> String {
+    let killed = "often for using too much memory";
+    match (code, signal) {
+        (_, Some(libc::SIGKILL)) => format!("the script was killed (signal 9), {killed}"),
+        (_, Some(n)) => format!("the script was ended by signal {n}"),
+        (Some(137), _) => format!("the script exited with code 137: a command was killed, {killed}"),
+        (Some(n @ 129..=192), _) => {
+            format!("the script exited with code {n}: a command was ended by signal {}", n - 128)
+        }
+        (code, _) => format!("the script exited with code {}", code.unwrap_or(-1)),
     }
 }
 
 struct TaskRun {
+    stop: Arc<AtomicBool>,
     mailbox: Mailbox,
     cfg: Arc<WorkerConfig>,
     spec: TaskSpec,
-    nested_runner: Option<Arc<dyn Podman>>,
+    nested: Option<Arc<nested::Runtime>>,
+    claim: Claim,
+    selection: String,
+    started: bool,
+    scratch_available: bool,
     task_dir: PathBuf,
     work_dir: PathBuf,
     stdout: PathBuf,
@@ -501,49 +587,38 @@ struct TaskRun {
 }
 
 impl TaskRun {
-    #[allow(unsafe_code)]
-    fn spawn(&self) -> Result<Child> {
+    fn spawn(&self, start: Instant, check: &mut impl FnMut() -> Result<()>) -> Result<Child> {
         let log = |path: &Path| File::create(path).with_context(|| format!("create {}", path.display()));
-        let mut cmd = Command::new("bash");
-        cmd.arg("./run.sh")
-            .current_dir(&self.work_dir)
-            .stdin(Stdio::null())
-            .stdout(log(&self.stdout)?)
+        let mut cmd = supervisor::command(&self.cfg, self.nested.is_some())?;
+        cmd.current_dir(&self.work_dir)
             .stderr(log(&self.stderr)?)
-            .env("PODDO_TASK_ID", &self.status.task_id)
-            .env("PODDO_CPUS", self.spec.resources.cpus.to_string())
-            .env("PODDO_RAM_GB", self.spec.resources.ram_gb.to_string())
-            .env("TMPDIR", self.work_dir.join("tmp"));
-        if !self.cfg.gpu_ids.is_empty() {
-            cmd.env("CUDA_VISIBLE_DEVICES", join_u32(&self.status.gpus_assigned));
-        }
-        cmd.envs(&self.spec.env);
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        cmd.spawn().context("failed to spawn run.sh")
+            .env("PODLY_TASK_ID", &self.status.task_id)
+            .env("PODLY_CPUS", self.spec.resources.cpus.to_string())
+            .env("PODLY_RAM_GB", self.spec.resources.ram_gb.to_string())
+            .env("TMPDIR", if self.cfg.binding.is_some() { "/tmp".into() } else { self.work_dir.join("tmp") });
+        // A global CDI option can expose devices even on a CPU-only
+        // worker. Default every zero-GPU assignment to an empty mask.
+        cmd.env("CUDA_VISIBLE_DEVICES", join_u32(&self.status.gpus_assigned));
+        // Number GPUs as nvidia-smi does. CUDA would otherwise put the
+        // fastest first, and a job could use a GPU assigned to another.
+        cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+        let left = Duration::from_secs(self.spec.time_limit_sec).saturating_sub(start.elapsed());
+        let deadline = supervisor::monotonic()?.saturating_add(left);
+        let nested = self.nested.is_some();
+        supervisor::spawn(&self.cfg, nested, &mut cmd, &self.stdout, &self.spec.env, deadline, check)
     }
 
-    fn stage(&self) -> Result<()> {
-        let Self { task_dir, work_dir, cfg, spec, status, .. } = self;
-        let _ = fs::remove_dir_all(work_dir);
+    fn stage(&self, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
+        let Self { work_dir, cfg, spec, status, .. } = self;
         for sub in ["input", "output", "tmp", "data"] {
             fs::create_dir_all(work_dir.join(sub))?;
         }
-        fs::copy(task_dir.join("task.json"), work_dir.join("task.json"))?;
-        fs::copy(task_dir.join("run.sh"), work_dir.join("run.sh"))?;
-        fs::set_permissions(work_dir.join("run.sh"), fs::Permissions::from_mode(0o755))?;
-        if task_dir.join("input").is_dir() {
-            copy_path_recursive(&task_dir.join("input"), &work_dir.join("input"))?;
-        }
-        fs::write(
-            work_dir.join("runtime.json"),
-            serde_json::to_vec_pretty(&RuntimeInfo {
+        let bundle = self.mailbox.bundle_dir(&spec.task_id)?;
+        crate::mailbox::inputs::stage(&bundle, work_dir, check)?;
+        ensure!(fs::read(work_dir.join("task.json"))? == serde_json::to_vec_pretty(spec)?, "staged task changed");
+        crate::mailbox::atomic_write_json(
+            &work_dir.join("runtime.json"),
+            &RuntimeInfo {
                 task_id: status.task_id.clone(),
                 node: cfg.node.clone(),
                 cpus: spec.resources.cpus,
@@ -551,178 +626,375 @@ impl TaskRun {
                 gpus: status.gpus_assigned.clone(),
                 exclusive: spec.resources.exclusive,
                 started_utc: status.started_utc.clone(),
-            })?,
+            },
         )?;
         if !spec.shared_data.is_empty() {
             let Some(ref sd_root) = cfg.shared_data else {
-                bail!("task requested shared_data, but worker has no --shared-data directory configured");
+                bail!("job requested shared_data, but worker has no --shared-data directory configured");
             };
-            let cache_root = cfg.scratch.join("cache");
-            let mut items: Vec<&str> = spec.shared_data.iter().map(String::as_str).collect();
-            items.sort_by_key(|r| r.trim_end_matches('/').len());
-            for rel in items {
-                stage_shared_data_item(sd_root, &cache_root, &work_dir.join("data"), rel)?;
-            }
+            crate::mailbox::inputs::stage_data(sd_root, work_dir, &spec.shared_data, check)?;
         }
         Ok(())
     }
 
     fn publish(&mut self, phase: &str, elapsed: Option<Duration>) {
+        self.mirror_logs();
         let st = &mut self.status;
         st.phase = phase.into();
+        st.delivery = self.task_dir.file_name().map(|name| name.to_string_lossy().into_owned());
         st.updated_utc = now_utc_rfc3339();
-        st.heartbeat_seq += 1;
         st.elapsed_sec = elapsed.unwrap_or_default().as_secs();
-        if elapsed.is_some() {
-            st.stdout_tail = read_tail_lines(&self.stdout, 20);
-            st.stderr_tail = read_tail_lines(&self.stderr, 20);
+        // Other phases get another update or a result. This diagnostic is
+        // the only way waiters can tell that a live worker lost its helper.
+        while let Err(error) = self.mailbox.write_task_status(st) {
+            if phase != "cleanup_unconfirmed" || self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            eprintln!("podly worker: cannot report unresolved cleanup for {}: {error:#}", st.task_id);
+            thread::sleep(Duration::from_secs(1));
         }
-        let _ = self.mailbox.write_task_status(st);
     }
 
-    fn monitor(&mut self, child: &mut Child, wall_start: Instant) -> (TerminalStatus, Option<i32>, Option<String>) {
-        let TaskTimeouts { wall_sec, idle_sec } = self.spec.timeouts;
-        let (mut last_status, mut last_activity) = (Instant::now(), Instant::now());
-        let sample_activity = |task: &Self| {
-            (
-                file_activity(&task.stdout),
-                file_activity(&task.stderr),
-                newest_mtime(&task.work_dir.join("output")),
-                newest_mtime(&task.work_dir.join("tmp/heartbeat")),
-            )
-        };
-        let mut prev_activity = sample_activity(self);
-        let (reason, message) = loop {
-            if let Ok(Some(st)) = child.try_wait() {
-                let code = st.code();
-                return if st.success() {
-                    (TerminalStatus::Succeeded, code, None)
-                } else {
-                    (TerminalStatus::Failed, code, Some(format!("run.sh exited with code {}", code.unwrap_or(-1))))
-                };
-            }
-            if self.mailbox.is_canceled(&self.status.task_id) {
-                break (TerminalStatus::Canceled, "canceled by user".into());
-            }
-            let elapsed = wall_start.elapsed();
-            if elapsed >= Duration::from_secs(wall_sec) {
-                break (TerminalStatus::WallTimeout, format!("exceeded wall_sec limit ({wall_sec}s)"));
-            }
-            if idle_sec > 0 {
-                let cur = sample_activity(self);
-                if cur != prev_activity {
-                    (prev_activity, last_activity) = (cur, Instant::now());
-                }
-                if last_activity.elapsed() >= Duration::from_secs(idle_sec) {
-                    break (TerminalStatus::IdleTimeout, format!("no output or activity for {idle_sec}s"));
+    // Children inherit only local streams. Live copies are advisory.
+    fn mirror_logs(&self) {
+        if let Ok(dir) = self.mailbox.live_dir(&self.status.task_id) {
+            for (path, name) in [(&self.stdout, "stdout.log"), (&self.stderr, "stderr.log")] {
+                if let Ok(mut file) = File::open(path)
+                    && let Ok(mut dest) = File::options().create(true).truncate(false).write(true).open(dir.join(name))
+                    && let Ok(meta) = dest.metadata()
+                    && file.seek(SeekFrom::Start(meta.len())).is_ok()
+                    && dest.seek(SeekFrom::Start(meta.len())).is_ok()
+                {
+                    let _ = std::io::copy(&mut file.take(1024 * 1024), &mut dest);
                 }
             }
-            if last_status.elapsed() >= self.cfg.status_interval {
-                self.publish("running", Some(elapsed));
+        }
+    }
+    // All tasks of a worker share one lookup per poll interval.
+    fn canceled(&self) -> bool {
+        let canceled = |s: &State| s.tasks().get(&self.status.task_id).is_some_and(|t| t.canceled);
+        self.mailbox.view_recent(self.cfg.poll_interval, canceled).unwrap_or_default()
+    }
+
+    fn stop_reason(&self, start: Instant) -> Option<(TerminalStatus, String)> {
+        // The mailbox lookup can block through a shutdown signal.
+        let canceled = !self.stop.load(Ordering::Relaxed) && self.canceled();
+        self.interruption(start, canceled)
+    }
+
+    fn wall_limit(&self) -> (TerminalStatus, String) {
+        (TerminalStatus::TimedOut, format!("exceeded the time limit ({}s)", self.spec.time_limit_sec))
+    }
+
+    fn interruption(&self, start: Instant, canceled: bool) -> Option<(TerminalStatus, String)> {
+        if self.stop.load(Ordering::Acquire) {
+            Some((TerminalStatus::Canceled, "worker stopped".into()))
+        } else if canceled {
+            Some((TerminalStatus::Canceled, "canceled by user".into()))
+        } else if start.elapsed() >= Duration::from_secs(self.spec.time_limit_sec) {
+            Some(self.wall_limit())
+        } else {
+            None
+        }
+    }
+
+    /// Wait for the end. True if podly stopped the job, false if the script ended by itself.
+    fn monitor(&mut self, child: &mut Child, wall_start: Instant, result: &mut TaskResult) -> Result<bool> {
+        let mut last_status = Instant::now();
+        let mut stopped = None;
+        let status = loop {
+            if stopped.is_none()
+                && let Some(reason) = self.stop_reason(wall_start)
+            {
+                if reason.0 == TerminalStatus::Canceled {
+                    result.cancel_observed_utc = Some(now_utc_rfc3339());
+                }
+                stopped = Some(reason);
+                drop(child.stdin.take());
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if last_status.elapsed() >= self.cfg.status_interval.min(Duration::from_secs(1)) {
+                self.publish("running", Some(wall_start.elapsed()));
                 last_status = Instant::now();
             }
             thread::sleep(Duration::from_millis(50));
         };
-        kill_process_group(child, self.cfg.sigkill_grace);
-        if let Some(runner) = self.nested_runner.as_deref() {
-            cleanup_nested_containers(runner, &self.status.task_id);
-        }
-        (reason, None, Some(message))
-    }
 
-    fn launch(&mut self) -> Result<Child> {
-        self.stage().context("staging failed")?;
-        self.publish("running", None);
-        self.spawn()
-    }
-
-    fn execute(mut self) {
-        self.status.started_utc = now_utc_rfc3339();
-        self.publish("staging", None);
-        let start = Instant::now();
-        let id = self.status.task_id.clone();
-        let mut result = TaskResult::new(id, self.spec.name.clone(), self.cfg.node.clone(), TerminalStatus::Failed);
-        let started = match self.launch() {
-            Ok(mut child) => {
-                (result.status, result.exit_code, result.error) = self.monitor(&mut child, start);
-                self.publish("finishing", Some(start.elapsed()));
-                // Collect partial outputs on failure without masking the process error.
-                if let Err(e) = self.collect_outputs(&mut result)
-                    && result.status.is_ok()
-                {
-                    result.status = TerminalStatus::Failed;
-                    result.error = Some(format!("{e:#}"));
-                }
-                true
+        let (code, signal, exceeded_grace) = match supervisor::report(child, status)? {
+            supervisor::Report::Exited { code, signal, exceeded_grace, timed_out, lost_output } => {
+                result.output_error = lost_output.map(|e| format!("part of the job's output is missing: {e}"));
+                stopped = stopped.or_else(|| timed_out.then(|| self.wall_limit()));
+                (code, signal, exceeded_grace)
             }
-            Err(e) => {
-                let _ = fs::remove_dir_all(&self.work_dir);
-                result.error = Some(format!("{e:#}"));
-                false
+            supervisor::Report::LaunchFailed(error) => {
+                let (status, message) = stopped.unwrap_or((TerminalStatus::Failed, error));
+                result.status = status;
+                result.error = Some(message);
+                return Ok(false);
             }
         };
-        result.started_utc = self.status.started_utc;
-        result.gpus_assigned = self.status.gpus_assigned;
-        result.stdout_tail = self.status.stdout_tail;
-        result.stderr_tail = self.status.stderr_tail;
-        result.wall_sec = self.status.elapsed_sec;
-        result.submitted_utc = self.spec.submitted_utc;
-        result.finished_utc = now_utc_rfc3339();
-        let _ = self.mailbox.write_task_result(&result);
-        if started {
-            let _ = fs::remove_dir_all(self.work_dir);
+
+        self.started = true;
+        if let Some(runtime) = &self.nested {
+            runtime.finish()?;
+            stopped = stopped.or_else(|| self.stop_reason(wall_start));
         }
+        result.exit_code = code;
+        if let Some((reason, message)) = stopped {
+            result.status = reason;
+            result.error = Some(message);
+            return Ok(true);
+        }
+        if exceeded_grace {
+            let grace = self.cfg.descendant_grace.as_secs();
+            result.warnings.push(format!(
+                "processes were still running {grace}s after the script ended and were stopped. Files they were writing may be incomplete"
+            ));
+        }
+        if code != Some(0) {
+            result.error = Some(exit_message(code, signal));
+        } else if result.output_error.is_some() {
+            result.error.clone_from(&result.output_error);
+        } else {
+            result.status = TerminalStatus::Succeeded;
+        }
+        Ok(false)
     }
 
-    fn collect_outputs(&self, result: &mut TaskResult) -> Result<()> {
-        self.copy_outputs(result).context("output collection failed")?;
-        for req in &self.spec.outputs.required_files {
-            if !result.output_files.contains(req) && !result.omitted_large_files.contains(req) {
-                bail!("missing required output file `{req}`");
+    fn launch(&mut self, start: Instant, result: &mut TaskResult) -> Result<Child> {
+        let mut check = || {
+            if let Some((status, message)) = self.stop_reason(start) {
+                result.status = status;
+                bail!("{message}");
+            }
+            Ok(())
+        };
+        check()?;
+        ensure!(self.scratch_available, "insufficient live scratch after claim");
+        self.cfg.check_resources()?;
+        // Limit mailbox traffic when staging a tree with many small files.
+        let mut last = Instant::now();
+        self.stage(&mut || {
+            if last.elapsed() >= Duration::from_millis(50) {
+                check()?;
+                last = Instant::now();
+            }
+            Ok(())
+        })
+        .context("staging failed")?;
+        check()?;
+        if self.spec.resources.nested_podman {
+            let runtime = self.nested.as_ref().context("no nested Podman runtime")?;
+            runtime.prepare(&self.work_dir, &self.claim)?;
+            check()?;
+        }
+        self.cfg.check_resources()?;
+        let permit = Request::Authorize(self.claim.clone());
+        loop {
+            check()?;
+            match self.mailbox.decide(&permit) {
+                Ok(Verdict::Recorded) => break,
+                Ok(Verdict::Excluded) => {
+                    check()?;
+                    result.status = TerminalStatus::Canceled;
+                    bail!("authorization excluded")
+                }
+                _ => thread::sleep(self.cfg.poll_interval),
             }
         }
-        Ok(())
+        self.cfg.check_resources()?;
+        if let Some(nested) = &self.nested {
+            nested.preflight()?;
+        }
+        // A receipt alone never starts a job. Require a positive view at
+        // each handoff check, including after writing the inert request.
+        let mut before_send = || loop {
+            let task = self.mailbox.task(&self.spec.task_id).ok().flatten();
+            if let Some((status, message)) = self.interruption(start, task.as_ref().is_some_and(|t| t.canceled)) {
+                result.status = status;
+                bail!("{message}");
+            }
+            if let Some(t) = task
+                && t.claim.as_ref() == Some(&self.claim)
+                && t.authorized
+                && t.result.is_none()
+            {
+                return Ok(());
+            }
+            thread::sleep(self.cfg.poll_interval);
+        };
+        before_send()?;
+        let child = self.spawn(start, &mut before_send)?;
+        self.publish("running", Some(start.elapsed()));
+        Ok(child)
     }
 
-    fn copy_outputs(&self, result: &mut TaskResult) -> Result<()> {
-        let src_root = &self.work_dir.join("output");
-        let mb_out_root = self.task_dir.join("output");
-        let artifacts_root = self.cfg.scratch.join("artifacts").join(&self.status.task_id);
-        let max_bytes = self.spec.outputs.max_return_mb.saturating_mul(1024 * 1024);
-        let mut files = Vec::new();
-        if src_root.is_dir() {
-            for entry in WalkDir::new(src_root).min_depth(1) {
-                let p = entry?.into_path();
-                let resolved = ensure_within_root(src_root, &p)?;
-                let meta = fs::metadata(&resolved)?;
-                if meta.is_file() {
-                    let rel = p.strip_prefix(src_root).unwrap_or(&p).to_string_lossy().into_owned();
-                    files.push((rel, resolved, meta.len()));
+    fn execute(mut self, start: Instant) -> Result<()> {
+        self.publish("staging", None);
+        while let Err(e) = fs::create_dir(&self.task_dir) {
+            eprintln!("podly worker: delivery allocation unresolved: {e}");
+            self.selection = generate_instance_id()?;
+            self.task_dir = self.mailbox.root().join("delivery").join(&self.selection);
+            thread::sleep(self.cfg.poll_interval);
+        }
+        let id = self.status.task_id.clone();
+        let mut result = TaskResult::new(id, self.spec.name.clone(), self.cfg.node.clone(), TerminalStatus::Failed);
+        // IDs are unique only within a mailbox. Never clear another run's scratch.
+        let created = fs::create_dir(&self.work_dir)
+            .with_context(|| format!("cannot create job workspace {}", self.work_dir.display()));
+        let mut keep_work = created.is_err();
+        match created.and_then(|()| self.launch(start, &mut result)) {
+            Ok(mut child) => {
+                let stopped = self.monitor(&mut child, start, &mut result).inspect_err(|_| {
+                    self.publish("cleanup_unconfirmed", Some(start.elapsed()));
+                })?;
+                // A script that ended by itself gets its outputs copied, whatever
+                // its exit code. After a stop they wait here for whoever needs them.
+                if stopped {
+                    keep_work = true;
+                    self.keep_folder(&mut result);
+                } else if let Err(e) = {
+                    self.publish("finishing", Some(start.elapsed()));
+                    self.collect_outputs(start, &mut result)
+                } {
+                    if e.is::<delivery::Unconfirmed>() {
+                        self.publish("cleanup_unconfirmed", Some(start.elapsed()));
+                        return Err(e);
+                    }
+                    keep_work = true;
+                    self.keep_folder(&mut result);
+                    result.output_error = Some(format!("{e:#}"));
+                    eprintln!("podly worker: {}: {e:#}", result.task_id);
+                    if result.status.is_ok() {
+                        result.status = TerminalStatus::Failed;
+                        result.error = Some(format!("{e:#}"));
+                    }
+                }
+            }
+            Err(e) => {
+                if e.is::<supervisor::HandoffUnconfirmed>() {
+                    self.publish("cleanup_unconfirmed", Some(start.elapsed()));
+                    return Err(e);
+                }
+                result.error = Some(format!("{e:#}"));
+            }
+        }
+        result.started_utc = self.status.started_utc.clone();
+        result.gpus_assigned = self.status.gpus_assigned.clone();
+        result.stdout_tail = read_tail_lines(&self.stdout, 20);
+        result.stderr_tail = read_tail_lines(&self.stderr, 20);
+        if result.status == TerminalStatus::Canceled && result.cancel_observed_utc.is_none() {
+            result.cancel_observed_utc = Some(now_utc_rfc3339());
+        }
+        result.elapsed_sec = start.elapsed().as_secs();
+        result.submitted_utc = self.spec.submitted_utc.clone();
+        result.finished_utc = now_utc_rfc3339();
+        self.publish("publishing", Some(start.elapsed()));
+        // Freeze once. Failed metadata writes never target the next selection.
+        let mut full = 0;
+        let selection = loop {
+            match self.seal_result(&result, full > 1) {
+                Ok(selection) => break selection,
+                Err(e) if is_full(&e) && full < 2 => {
+                    full += 1;
+                    if full == 1 {
+                        // The copies made while it ran take as much space again.
+                        self.drop_live_logs();
+                        continue;
+                    }
+                    let why = result.output_error.take().unwrap_or_else(|| "the mailbox is full".into());
+                    let error = format!(
+                        "{why}. Only the end of the log was saved. All of it is in {} and .stderr",
+                        self.stdout.display()
+                    );
+                    if result.status.is_ok() {
+                        result.status = TerminalStatus::Failed;
+                        result.error = Some(error.clone());
+                    }
+                    result.output_error = Some(error);
+                }
+                Err(e) => {
+                    eprintln!("podly worker: sealing result: {e:#}");
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+        };
+        let publication = Request::Publish(Publication {
+            claim: self.claim.clone(),
+            status: result.status.scheduled()?,
+            started: self.started,
+            selection,
+            delivery_complete: self.started && result.output_error.is_none() && result.local_artifacts_dir.is_none(),
+        });
+        loop {
+            match self.mailbox.decide(&publication) {
+                Ok(Verdict::Recorded) => break,
+                Ok(Verdict::Excluded) => {
+                    let given_up = self.mailbox.given_up(&self.claim.execution, self.cfg.poll_interval);
+                    ensure!(given_up, "publication excluded; preserving workspace");
+                    // The job counts as crashed. Keep its folder and log, as after a crash.
+                    if !keep_work {
+                        self.keep_folder(&mut result);
+                    }
+                    eprintln!("podly worker: {} stays crashed, because this worker was given up", result.task_id);
+                    return Ok(());
+                }
+                answer => {
+                    eprintln!("podly worker: publication unresolved: {answer:?}");
+                    thread::sleep(Duration::from_secs(1));
                 }
             }
         }
-        files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
-
-        let mut used = 0u64;
-        for (rel, resolved, size) in files {
-            let dst = if used.saturating_add(size) <= max_bytes {
-                used = used.saturating_add(size);
-                let dst = mb_out_root.join(&rel);
-                result.output_files.push(rel);
-                dst
-            } else {
-                result.local_artifacts_dir.get_or_insert_with(|| artifacts_root.to_string_lossy().into_owned());
-                let dst = artifacts_root.join("output").join(&rel);
-                result.omitted_large_files.push(rel);
-                dst
-            };
-            if let Some(p) = dst.parent() {
-                fs::create_dir_all(p)?;
-            }
-            fs::copy(&resolved, &dst)?;
+        if !keep_work && let Err(e) = remove_workspace(&self.work_dir) {
+            eprintln!("podly worker: cannot remove job workspace {}: {e}", self.work_dir.display());
         }
-        result.output_files.sort();
-        result.omitted_large_files.sort();
+        if full < 2 {
+            for log in [&self.stdout, &self.stderr] {
+                let _ = fs::remove_file(log);
+            }
+        }
         Ok(())
+    }
+
+    fn keep_folder(&self, result: &mut TaskResult) {
+        let folder = leftovers::keep(&self.cfg.scratch, &self.status.task_id, &self.work_dir);
+        result.local_artifacts_dir = Some(folder.display().to_string());
+    }
+
+    fn drop_live_logs(&self) {
+        if let Ok(dir) = self.mailbox.live_dir(&self.status.task_id) {
+            for name in ["stdout.log", "stderr.log"] {
+                let _ = fs::remove_file(dir.join(name));
+            }
+        }
+    }
+
+    fn seal_result(&self, result: &TaskResult, shorten: bool) -> Result<String> {
+        let metadata = generate_instance_id()?;
+        let dir = self.task_dir.join(&metadata);
+        fs::create_dir(&dir)?;
+        if let Err(e) = self.seal_files(&dir, result, shorten) {
+            // This name was never published. The caller tries a fresh one.
+            let _ = fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        Ok(format!("{}:{metadata}", self.selection))
+    }
+
+    fn seal_files(&self, dir: &Path, result: &TaskResult, shorten: bool) -> Result<()> {
+        let mut buf = vec![0; 128 * 1024];
+        for (path, name) in [(&self.stdout, "stdout.log"), (&self.stderr, "stderr.log")] {
+            if shorten {
+                crate::mailbox::inputs::seal_bytes(&dir.join(name), &read_tail(path).unwrap_or_default())?;
+            } else if path.try_exists()? {
+                crate::mailbox::inputs::seal_copy(path, &dir.join(name), &mut buf, &mut || Ok(()))?;
+            } else {
+                ensure!(!self.started, "missing job stream {name}");
+                crate::mailbox::inputs::seal_bytes(&dir.join(name), b"")?;
+            }
+        }
+        crate::mailbox::inputs::seal_bytes(&dir.join("result.json"), &serde_json::to_vec_pretty(result)?)
     }
 }

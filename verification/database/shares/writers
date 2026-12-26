@@ -1,0 +1,26 @@
+#!/bin/sh
+# Each process waits at its own gate. All are released by one console line.
+set -eu
+root=$1 id=$2 count=$3 delay=$4
+shift 4
+d=$(mktemp -d)
+# One shared pipe per worker. Child and parent hold the pipe open.
+for i in "$@"; do
+    mkfifo "$d/$i"
+    (exec 3<>"$d/$i"; exec share_probe "$root" write "$id" "$i" "$count" "$delay" <&3) >"$d/log$i" &
+    echo $! >"$d/pid$i"
+done
+for i in "$@"; do
+    until grep -q ready "$d/log$i"; do
+        kill -0 "$(cat "$d/pid$i")"
+        sleep 0.02
+    done
+done
+echo ready
+read -r signal
+test "$signal" = go
+for i in "$@"; do echo go >"$d/$i"; done
+for i in "$@"; do
+    wait "$(cat "$d/pid$i")"
+    tail -n +2 "$d/log$i"
+done

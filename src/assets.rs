@@ -30,6 +30,19 @@ const BUNDLED_FILES: &[(&str, &str, bool)] = &[
     ("defaults/tmux.conf", include_str!("../defaults/tmux.conf"), false),
 ];
 
+/// Only files baked into each image count. squid.conf is mounted at runtime.
+pub(crate) fn image_checksum(proxy: bool) -> String {
+    let mut hash = crc32fast::Hasher::new();
+    for &(name, body, executable) in BUNDLED_FILES {
+        if name != "squid.conf" && (name == "Containerfile.proxy") == proxy {
+            hash.update(name.as_bytes());
+            hash.update(&[u8::from(executable)]);
+            hash.update(body.as_bytes());
+        }
+    }
+    format!("{:08x}", hash.finalize())
+}
+
 /// Materializes embedded image build and proxy assets into `$STATE_DIR/assets/<hash>/`.
 ///
 /// Places files under `state_dir` (inside `$HOME`) rather than `/tmp` or `$TMPDIR`,

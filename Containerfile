@@ -1,5 +1,5 @@
-# poddo base image: Claude Code, Codex and a comfortable zsh on Debian 13.
-# Projects extend it with .poddo/Containerfile
+# podly base image: Claude Code, Codex and a comfortable zsh on Debian 13.
+# Projects extend it with .podly/Containerfile
 # (`ARG BASE` / `FROM $BASE`).
 FROM docker.io/library/debian:trixie-slim
 
@@ -14,14 +14,14 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|' /etc/apt/sources.li
  && apt-get -o Acquire::https::Verify-Peer=false install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-# uid/gid 1000. poddo maps the host user onto it (--userns keep-id), so files the
+# uid/gid 1000. podly maps the host user onto it (--userns keep-id), so files the
 # agent writes in the workspace are owned by the host user, on Linux and macOS alike.
 RUN groupadd --gid 1000 dev \
     && useradd --uid 1000 --gid 1000 -m -s /bin/zsh dev \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl git less locales procps psmisc file jq tree ncurses-term \
-        bat eza fd-find fzf nano neovim ripgrep tmux python3 \
+        bat eza fd-find fzf nano ripgrep tmux python3 \
         zsh zsh-autosuggestions zsh-syntax-highlighting \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -33,17 +33,32 @@ ENV LANG="en_US.UTF-8" LC_ALL="en_US.UTF-8"
 RUN ln -s /usr/bin/batcat /usr/local/bin/bat \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd
 
-COPY --chmod=755 entrypoint.sh /usr/local/bin/poddo-entrypoint
+# Debian 13's Neovim predates vim.pack. Keep the release runtime alongside the binary.
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) arch=x86_64; sha=c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0 ;; \
+        arm64) arch=arm64; sha=2b7008f7f7dbf794b5d9e9a21422d629b4e46df98954b67eca1e0700c21f98b8 ;; \
+        *) echo "Unsupported Neovim architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-$arch.tar.gz" -o /tmp/nvim.tar.gz; \
+    echo "$sha  /tmp/nvim.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/nvim; \
+    tar -xzf /tmp/nvim.tar.gz --no-same-owner --strip-components=1 -C /opt/nvim; \
+    rm /tmp/nvim.tar.gz; \
+    ln -s /opt/nvim/bin/nvim /usr/local/bin/nvim; \
+    nvim --version
+
+COPY --chmod=755 entrypoint.sh /usr/local/bin/podly-entrypoint
 
 # Defaults for zsh and tmux, read before the user's own ~/.zshrc and ~/.tmux.conf.
-COPY defaults/zshrc /etc/zsh/poddo.zsh
+COPY defaults/zshrc /etc/zsh/podly.zsh
 COPY defaults/tmux.conf /etc/tmux.conf
-RUN echo 'source /etc/zsh/poddo.zsh' >> /etc/zsh/zshrc
+RUN echo 'source /etc/zsh/podly.zsh' >> /etc/zsh/zshrc
 
 USER dev
 WORKDIR /home/dev
 
-# `poddo build` changes this value, which reruns the installs below (latest versions).
+# `podly build` changes this value, which reruns the installs below (latest versions).
 ARG AGENTS_BUST=0
 
 # Codex. CODEX_HOME points the install away from ~/.codex, which is mounted at run time.
@@ -60,7 +75,7 @@ RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install-claude.sh \
 
 # Mount points, and an empty .zshrc so zsh doesn't open its new-user wizard when no
 # dotfiles are set up (a .zshrc in the dotfiles folder replaces it).
-RUN mkdir -p /home/dev/.claude /home/dev/.codex /home/dev/.local/state/poddo \
+RUN mkdir -p /home/dev/.claude /home/dev/.codex /home/dev/.local/state/podly \
     && touch /home/dev/.zshrc
 
 ENV PATH="/home/dev/.local/bin:${PATH}" \
@@ -70,5 +85,5 @@ ENV PATH="/home/dev/.local/bin:${PATH}" \
     DISABLE_TELEMETRY=1 \
     DO_NOT_TRACK=1
 
-ENTRYPOINT ["/usr/local/bin/poddo-entrypoint"]
+ENTRYPOINT ["/usr/local/bin/podly-entrypoint"]
 CMD ["zsh"]

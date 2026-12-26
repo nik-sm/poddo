@@ -1,8 +1,10 @@
-Scope: Run on the host to verify prerequisites and manage this machine's sandboxed worker container.
-
 Examples:
-  poddo worker doctor --mailbox /mnt/cluster/mailbox --scratch /scratch/poddo-scratch
-  poddo worker register --mailbox /mnt/cluster/mailbox --scratch /scratch/poddo-scratch --gpus auto --save
-  poddo worker unregister
+  podly worker doctor --mailbox /mnt/mailbox --scratch /scratch/podly
+  podly worker start --mailbox /mnt/mailbox --scratch /scratch/podly --save
+  podly worker stop --drain             Finish running jobs, take no new ones
+  podly worker stop                     Stop now and cancel running jobs
+  podly worker stop --name oak --gone   The machine oak will never come back
 
-Docs: docs/cluster-setup.md | docs/cluster-walkthrough.md
+The mailbox is a folder that all machines share. Scratch is a fast local folder.
+Add --gpus auto to offer NVIDIA GPUs.
+After a crash or reboot, run start again. Start and stop are safe to repeat.

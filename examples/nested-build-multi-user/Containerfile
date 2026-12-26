@@ -1,6 +1,6 @@
-# nested-build-multi-user: rootless Podman inside poddo for images with several Unix users.
-# Start on the host with poddo --cap-add=SETUID --cap-add=SETGID --cap-add=SYS_CHROOT
-ARG BASE=localhost/poddo-base
+# nested-build-multi-user: rootless Podman inside podly for images with several Unix users.
+# Start on the host with podly run --cap-add=SETUID --cap-add=SETGID --cap-add=SYS_CHROOT
+ARG BASE=localhost/podly-base
 FROM $BASE
 USER root
 # The id range for containers inside the sandbox. It must lie within the ids of the sandbox:
@@ -21,6 +21,6 @@ RUN printf '%s\n' '[storage]' 'driver="overlay"' > /etc/containers/storage.conf 
     '[containers]' 'netns="host"' 'utsns="host"' 'volumes=["/proc:/proc"]' \
     'default_sysctls=[]' 'keyring=false' > /etc/containers/containers.conf
 ENV BUILDAH_ISOLATION=chroot
-# Podman 5 warns on every command when the host uses cgroups v1 (e.g. Enterprise Linux 8).
+# Podman 5 warns on every command when the host uses cgroups v1.
 ENV PODMAN_IGNORE_CGROUPSV1_WARNING=1
 USER dev

@@ -1,159 +1,102 @@
-# Poddo Cluster Task Specification
+# Job scripts and task.json
 
-Concise reference for orchestrators and subagents dispatching compute jobs with `poddo cluster`.
+This page describes how to write, submit and check a job. `podly cluster submit --help` lists all options. `podly commands --json` lists all commands.
+JSON fields and environment variables use the word "task" for a job.
 
-## 1. Quick CLI Cheatsheet
-
-Use `poddo commands --json` for the command index and `poddo cluster submit --help` for all task options. Supply exactly one script or `--cmd`. Each `--input` needs a distinct basename.
-
-By default, `submit` limits a task to `--wall-sec 14400` (4 hours total) and `--idle-sec 1800` (30 minutes without activity). Use `--idle-sec 0` to disable the idle limit. Both `submit --wait --timeout SEC` and `wait ID --timeout SEC` limit only the client wait. Without `--timeout`, `submit --wait` keeps waiting through mailbox visibility delays. A separate `wait` retries a missing ID for up to 60 seconds.
-
-For automation, preview the task, capture its ID, then bound how long the client waits.
+## Quick start
 
 ```sh
-poddo cluster nodes --json
-poddo cluster submit --cmd 'echo ready' --dry-run --json &&
-  id=$(poddo cluster submit --cmd 'echo ready' --quiet) &&
-  poddo cluster wait "$id" --timeout 300 --json
+podly cluster nodes --json                                            # list the machines
+podly cluster submit --dry-run --json --cmd 'echo ready'              # check that a machine could run it
+id=$(podly cluster submit --quiet --cmd 'echo ready > output/note')   # prints only the ID
+podly cluster wait "$id" --timeout 10m --json                         # blocks, then prints the result
+podly cluster status "$id" --json | jq -r .output_directory           # where the outputs are
 ```
 
-A dry run checks the spec, input paths and matching online nodes without copying inputs or queuing work. `submit --json` returns the ID, name and matching nodes. `submit --wait --json` returns the final result. `wait --json` returns one result for a single distinct ID or an array for multiple IDs. Exit 0 means success, 1 means task failure or task timeout, 2 means worker loss or cancellation, 3 means an ID remained invisible (`task_not_visible`), and 124 means the client stopped waiting. A wait timeout leaves the task in place. Inspect `poddo cluster status "$id" --json` before resubmitting. Invalid arguments and setup errors can also exit nonzero, with diagnostics on stderr.
+An empty directory becomes a mailbox when the first worker starts. Until then, `podly cluster nodes --json` exits with code 1, explains the problem on stderr and leaves stdout empty. An initialized mailbox with no visible workers returns `[]` and exits with code 0.
 
-Omit `task_id` in a reusable spec so each submission gets a fresh ID. An explicit ID must be unique across queued, running and finished tasks, even with `--force`.
+Exit codes of `wait` and `submit --wait`:
 
-### More examples
+| Code | Meaning |
+|---|---|
+| 0 | Succeeded |
+| 1 | Failed or timed out. For `submit`, also if no machine matches |
+| 2 | Canceled, or its worker is lost, crashed or `cleanup_unconfirmed`. Also an invalid option |
+| 3 | No such job (`task_not_visible`) or no readable mailbox (`mailbox_unreadable`) for 60 seconds |
+| 4 | No live worker could run it for 60 seconds (`no_worker`). It stays queued |
+| 124 | Your `--timeout` expired. The job continues |
 
-```sh
-# Discover available nodes, CPUs, RAM, GPUs, tags, and stale status
-poddo cluster nodes
-poddo cluster nodes --json
+After an error, look at `podly cluster status ID --json` before you submit again. After 4 or 124 the job still exists.
 
-# Submit an inline command or script
-poddo cluster submit \
-  --name my-task \
-  --cpus 16 --ram-gb 64 \
-  --tag avx2 \
-  --shared-data datasets/my-data/ \
-  --input ./config.json \
-  --require-output metrics.jsonl \
-  ./run.sh
+## The script
 
-# Submit using a task.json spec + script (CLI flags override JSON fields)
-poddo cluster submit --spec ./task.json --input ./config.json ./run.sh
+Any script works if its first line names a program in the worker's image, such as `#!/usr/bin/env python3`.
+Without a shebang line, it runs in Bash. `--cmd` takes a Bash command instead of a script, and runs it with `set -euo pipefail`.
 
-# Validate without submitting
-poddo cluster submit --dry-run --cpus 16 --ram-gb 64 --cmd 'echo test'
-
-# Wait for completion (exit 0 ok, 1 failed/timeout, 2 worker dead/canceled, 3 not visible, 124 wait timeout)
-poddo cluster wait <task_id>
-poddo cluster wait <id1> <id2> --any     # wake up as soon as any task completes
-
-# Inspect queue, running tasks, live dashboard, and logs (works on host or inside sandbox)
-poddo cluster status
-poddo cluster status <task_id> --json
-poddo cluster watch                     # live nodes + tasks dashboard (Ctrl-C to exit)
-poddo cluster logs <task_id> [-f] [--stderr] [--tail 50]
-poddo cluster cancel <task_id>
-
-# Print this built-in specification from any machine with `poddo` installed
-poddo cluster spec
-```
-
-### Example `--spec task.json` Submission
-
-Write a `task.json` spec and a `run.sh` entrypoint (plus any optional `--input` files):
-
-`task.json`:
-```json
-{
-  "schema_version": 1,
-  "name": "my-task",
-  "resources": {
-    "cpus": 8,
-    "ram_gb": 32,
-    "gpus": 0,
-    "disk_gb": 20,
-    "require_tags": ["avx2"]
-  },
-  "timeouts": {
-    "wall_sec": 3600,
-    "idle_sec": 600
-  },
-  "shared_data": ["datasets/my-data/"],
-  "outputs": {
-    "max_return_mb": 512,
-    "required_files": ["metrics.jsonl"]
-  }
-}
-```
-
-`run.sh`:
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-my-tool run \
-  --threads "$PODDO_CPUS" \
-  --config ./input/config.json \
-  --data ./data/datasets/my-data/input.tar.gz \
-  --out ./output/
-```
-
-`config.json`:
-```json
-{
-  "mode": "fast"
-}
-```
-
-Submit with `--spec` (optional CLI flags override fields in `task.json`, useful for parameter sweeps):
-```sh
-poddo cluster submit --spec ./task.json --input ./config.json ./run.sh --wait
-```
-
-## 2. Task Execution Contract (`run.sh`)
-
-Every task executes `bash ./run.sh` inside a fresh local working directory on the worker's fast scratch disk (`cwd` = work directory):
+It starts in a new folder on the worker's local disk:
 
 ```text
-./
-  task.json        # immutable task spec
-  runtime.json     # assigned node, cpus, ram_gb, gpus, exclusive, started_utc
-  run.sh           # executable entrypoint
-  input/           # bundled task inputs (copied locally)
-  output/          # write returnable outputs here
-  tmp/             # local scratch space (never copied to mailbox)
-  data/            # read-only links to locally cached `shared_data` entries
+run.sh        your script, always under this name
+input/        copies of what you passed with --input
+output/       files written here are copied back
+data/         copies of what you named with --shared-data
+tmp/          the same as /tmp, private to this job
+task.json     the job as submitted
+runtime.json  node, cpus, ram_gb, gpus, exclusive, started_utc
 ```
 
-**Environment variables injected into `run.sh`**
+| Variable | Value |
+|---|---|
+| `PODLY_TASK_ID` | The job's ID |
+| `PODLY_CPUS`, `PODLY_RAM_GB` | The CPUs and RAM it reserved |
+| `CUDA_VISIBLE_DEVICES` | Its GPUs, such as `0,1`. Empty without `--gpus` |
+| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID`, so that numbers match `nvidia-smi` |
+| `TMPDIR` | `/tmp` |
 
-Task environment entries (`--env` or `env` in the spec) take precedence. Leave these names unset to use the worker-provided values.
-- `PODDO_TASK_ID` -- unique task ID (`YYYY-MM-DD--HH-MM-SS--<hash>`; pass `--label poddo.task=$PODDO_TASK_ID` to nested Podman runs for automatic cleanup on cancel/timeout)
-- `PODDO_CPUS` -- allocated CPU count
-- `PODDO_RAM_GB` -- allocated RAM budget in GB
-- `TMPDIR` -- points to `./tmp`
-- `CUDA_VISIBLE_DEVICES` -- assigned GPU indices (e.g. `0,1`), or `""` when `gpus = 0` on a GPU node
+Variables from `--env` override these, so do not use these names.
 
-Example `run.sh`:
-```bash
+```sh
 #!/usr/bin/env bash
 set -euo pipefail
-
-my-tool run \
-  --threads "$PODDO_CPUS" \
-  --config ./input/config.json \
-  --data ./data/datasets/my-data/input.tar.gz \
-  --out ./output/results/
+my-tool --threads "$PODLY_CPUS" --config input/config.json --data data/datasets/my-data --out output/
 ```
 
-## 3. Strict `task.json` Schema (v1)
+**Outputs.** If the script exits by itself, all files in `output/` are copied back, whatever the exit code. Empty folders are not copied.
+Links are copied as links, so write the files themselves to `output/`.
+If a file cannot be read or its name is not UTF-8, the other files are copied, the job fails and the file stays on the worker.
+With `--require-output FILE`, the job fails if that file is missing.
 
-All paths (`shared_data`, `outputs.required_files`) MUST be relative (no leading `/`, no `.` or `..` traversal). Symlinks in `./output/` pointing outside `./output/` are rejected.
+**Inputs.** `--input PATH` copies a file or folder to `input/`. Links are replaced by the files they point to. Each input needs a different name.
+
+**Shared data.** `--shared-data PATH` copies a dataset, relative to the worker's shared data folder, to `data/`. The copy counts against the time limit and the scratch disk.
+To read a large dataset without copying it, use the path `/shared-data`, and select machines that have it with `--node` or `--tag`.
+
+**Background processes.** End the script with `wait`. Processes still running 30 seconds after the script exits are stopped, and the result has a warning.
+
+**Stopping.** On cancellation or at the time limit, the script receives `SIGTERM`, and `SIGKILL` 15 seconds later. Its outputs stay on the worker. `podly cluster status ID` shows how to get them.
+[Stop a job](jobs.md#5-stop-a-job) describes the effect in each state.
+
+**Limits.** Reservations decide which jobs fit on a machine. They are not enforced. A job that uses more RAM than it reserved can cause other jobs to fail.
+
+**Isolation.** Jobs on a machine can read each other's files in the scratch folder. They cannot access the mailbox. They cannot access each other's processes, except with `--nested-podman`.
+
+## Submitting
+
+- `--time-limit` defaults to `4h` and includes copying inputs and outputs.
+- `--name` is only a label. Other commands take the ID that `submit` prints.
+- `submit` fails if no online machine matches. `--force` queues the job anyway, with the same requirements.
+- `--dry-run` copies and queues nothing. It checks only the top level of input folders.
+- `submit --json` prints the ID and the matching machines. With `--wait` it prints the result.
+
+Omitted settings come from `.podly/cluster_config.toml` in the project, then from the built-in defaults: 1 CPU, 4 GB RAM, 1 GB scratch, no GPU.
+Options override `task.json`, which overrides both.
+
+### task.json
+
+`podly cluster submit --spec task.json ./run.sh` reads settings from a file. All fields are optional. Unknown or repeated fields are errors.
 
 ```json
 {
-  "schema_version": 1,
   "name": "my-task",
   "target_node": null,
   "resources": {
@@ -162,16 +105,13 @@ All paths (`shared_data`, `outputs.required_files`) MUST be relative (no leading
     "gpus": 0,
     "disk_gb": 100,
     "exclusive": false,
+    "nested_podman": false,
     "require_tags": ["avx2"]
   },
-  "timeouts": {
-    "wall_sec": 14400,
-    "idle_sec": 1800
-  },
+  "time_limit_sec": 14400,
   "shared_data": ["datasets/my-data/"],
   "outputs": {
-    "max_return_mb": 512,
-    "required_files": ["metrics.jsonl", "summary.json"]
+    "required_files": ["metrics.jsonl"]
   },
   "env": {
     "DATASET_KEY": "my-data"
@@ -179,32 +119,91 @@ All paths (`shared_data`, `outputs.required_files`) MUST be relative (no leading
 }
 ```
 
-- **`timeouts.idle_sec`**: starts after `shared_data` staging finishes. Resets on stdout/stderr writes, `./output/` updates, or `touch ./tmp/heartbeat`. Set to `0` to disable.
-- **`outputs.max_return_mb`**: small files are returned first up to the cap; oversized files stay on the worker under `<scratch>/artifacts/<task_id>/` (mounted at `/poddo-scratch/artifacts/<task_id>/` inside the worker container) and are listed in `result.json` (`omitted_large_files` + `local_artifacts_dir`).
+- `"target_node": null` clears a project's default machine.
+- `--tag` replaces `require_tags`. `--env` changes single variables. `--shared-data` and `--require-output` add to their lists.
+- Paths are relative, without `.` or `..`.
+- `task_id` is optional. By default each submission gets a new ID. An ID can be used only once. Set it if the submitting program could exit before it reads the ID.
 
-## 4. Shared Mailbox Layout (3 Directories)
+## Will my job have to wait?
 
-```text
-/mailbox/
-  nodes/<node>.json          # worker heartbeat_seq, live capacity, running_tasks
-  queue/<task_id>/           # waiting tasks (staged via .tmp-<id>, atomic rename)
-  tasks/<task_id>/           # claimed, running, and completed tasks
-    task.json, run.sh, input/
-    status.json              # live phase (staging/running/finishing) + log tails
-    cancel                   # sentinel written by `poddo cluster cancel`
-    stdout.log, stderr.log   # live task stdout/stderr redirected directly to mailbox
-    output/                  # returned outputs (copied before result.json)
-    result.json              # written atomically LAST; existence == finished
+Jobs start in submission order when they fit.
+Smaller jobs can repeatedly start before a large one. `--exclusive` prevents this, because one machine then stops taking jobs submitted later.
+
+- `--node NAME`: only that machine.
+- `--gpus N`: only machines with enough free GPUs. Each GPU goes to one job at a time.
+- Without `--gpus`: machines without GPUs first, then the others.
+- `--tag TAG`: only machines with that tag. Workers set `x86_64` or `aarch64`, `avx2`, `avx512`, and `cpu` or `gpu` automatically.
+- `--exclusive`: no other job runs on the machine at the same time. If all machines are busy, one finishes its jobs first and takes no later ones.
+- `--nested-podman`: for jobs that run Podman. Each capable machine runs one of these at a time, alongside ordinary jobs.
+  Containers and volumes are removed afterwards. Images are kept. Write results to `output/`, for example with `podman run -v "$PWD/output:/results" …`.
+  Use Podman only with this option, and only with its default storage.
+
+The JSON of `submit`, `--dry-run` and, while the job is queued, `status` lists the machines:
+
+| Field | Meaning |
+|---|---|
+| `matching_nodes` | Online and able to run it at some point |
+| `available_nodes` | Could start it now |
+| `blocked_nodes` | Match, but cannot start it yet, with the reason, such as `nested_podman_busy` |
+| `mismatches` | Cannot run it, with the reason |
+
+In `status ID --json` these are under `scheduling`. These commands reserve nothing.
+
+## Reading the state
+
+Read `state` in `podly cluster status ID --json`.
+
+| `state` | Meaning |
+|---|---|
+| `queued` | Waiting for a machine |
+| `starting`, `staging`, `running`, `finishing`, `publishing` | A worker has it |
+| `lost` | Its worker stopped reporting or was replaced. The job may still finish |
+| `cleanup_unconfirmed` | Some of its processes may still be running. Check that machine |
+| `succeeded`, `failed`, `timed_out`, `canceled` | Finished |
+| `crashed` | Its worker died. The script may have run partly |
+
+**A job never runs twice.** To run it again, check what the first run did, then submit a copy with `podly cluster resubmit ID`.
+
+Once `result` is not null, it is final:
+
+| Field | Meaning |
+|---|---|
+| `status` | `succeeded`, `failed`, `timed_out`, `canceled` or `crashed` |
+| `exit_code`, `error` | The script's exit code, and the reason as text |
+| `output_files`, `output_sizes` | The files copied back, and their sizes in bytes in the same order |
+| `warnings` | Problems that did not change the result |
+| `output_error` | Why output files or part of the log could not be copied |
+| `local_artifacts_dir` | The folder on the worker with files that were not copied, or null. In the worker, `/podly-scratch` is the scratch folder |
+| `stdout_tail`, `stderr_tail` | The last lines of output |
+| `elapsed_sec`, `finished_utc` | Empty or zero for a crashed job |
+
+`wait --json` prints one result for one ID and a list for several. `status --json` adds `output_directory`, which is null after a cleanup.
+
+## Other commands
+
+```sh
+podly cluster status [--all]                 # running jobs, the next 20 queued and the latest 10 finished
+podly cluster logs ID [-f] [--stderr] [--tail 50]
+podly cluster wait ID1 ID2 --any             # returns when the first one finishes
+podly cluster cancel ID... --json
+podly cluster cleanup ID... --dry-run        # delete inputs and outputs, keep logs and results
+podly cluster cleanup --older-than 30d --yes # add --logs to delete the logs too
 ```
 
-Terminal `status` values in `result.json`: `succeeded`, `failed`, `wall_timeout`, `idle_timeout`, `canceled`, `worker_crashed`.
+To list every job, pass `--all`, also with `--json`. If queued jobs are omitted, a message on stderr says so.
 
-## 5. Scheduling Priority & Placement
+`cancel` and `cleanup` process each ID separately and exit 1 if any fails. With `--json` they print one outcome per ID:
+`canceled_queued`, `signaled_running` or `already_finished` for `cancel`, and `would_remove`, `removed` or `nothing_to_remove` for `cleanup`.
+Copy the outputs you need before a cleanup. Podly never deletes them automatically.
 
-Workers poll `/mailbox/queue/` and claim matching tasks atomically (`queue/<id>` -> `tasks/<id>`). A node is considered a **GPU node** when it is registered with `--gpus auto` or `--gpus 0,1,...` (`gpus_total > 0`), not via `--tag` (registering GPUs also auto-adds the `gpu` tag).
+## Files in the mailbox
 
-1. **Pinned node (`--node NAME`):** only the named worker claims the task.
-2. **GPU tasks (`--gpus > 0`):** only GPU nodes (`gpus_total > 0`) with enough free GPUs claim the task, assigning disjoint `CUDA_VISIBLE_DEVICES`.
-3. **Non-GPU tasks (`--gpus 0`, untargeted):** prefer CPU-only nodes (`gpus_total == 0`) first. A GPU worker skips an untargeted 0-GPU task while any online CPU-only node currently has free capacity to claim it; if all CPU nodes are full (or only GPU nodes are online), the task spills onto the GPU node with `CUDA_VISIBLE_DEVICES=""`.
-4. **Exclusive tasks (`--exclusive`):** while a matching exclusive task is queued, eligible workers stop claiming new shared tasks until running tasks drain, then execute the exclusive task alone.
-5. **Other resources & tags (`cpus`, `ram_gb`, `disk_gb`, `--tag`):** exact capacity/tag match with no special ordering.
+Use the commands to read jobs. Folders can be incomplete or unused, and only the schedule records which ones are valid. Do not edit files in the mailbox.
+
+| Path | Purpose |
+|---|---|
+| `schedule-v1/` | Every decision about jobs and workers, in a [Podly database](database.md) |
+| `bookmark/current` | A copy of the current state, so that commands start faster. Safe to delete |
+| `bundles/` | Submitted scripts and inputs |
+| `live/` | Heartbeats, and logs of jobs that still run |
+| `delivery/` | Results, final logs and outputs |

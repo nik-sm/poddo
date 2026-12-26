@@ -1,0 +1,4 @@
+["failure", 1, 1, 0, 1, 1, "failed"]
+["queued", 0, 0, 1, 0, 0, "canceled"]
+["running", 1, 1, 1, 1, 1, "canceled"]
+["success", 1, 1, 0, 1, 1, "succeeded"]

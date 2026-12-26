@@ -1,20 +1,20 @@
-# poddo defaults for interactive zsh. /etc/zsh/zshrc sources this file before ~/.zshrc,
-# so a .zshrc in ~/.config/poddo/dotfiles/ adds to these settings or overrides them.
+# podly defaults for interactive zsh. /etc/zsh/zshrc sources this file before ~/.zshrc,
+# so a .zshrc in ~/.config/podly/dotfiles/ adds to these settings or overrides them.
 #
 # Claude Code copies the aliases and functions of an interactive shell into the shell its
 # agent runs commands in, so no alias here changes a command that agents use (cp, mv, grep,
 # cat, ls, ...).
 
-# The cyan [poddo] prefix marks a shell in the sandbox. A hook adds it before each prompt,
+# The cyan [podly] prefix marks a shell in the sandbox. A hook adds it before each prompt,
 # so it stays when a ~/.zshrc sets a prompt of its own.
-_poddo_prompt() {
-  local prefix='%F{cyan}[poddo]%f '
+_podly_prompt() {
+  local prefix='%F{cyan}[podly]%f '
   [[ $PS1 == "$prefix"* ]] || PS1="${prefix}${PS1}"
 }
 autoload -Uz add-zsh-hook
-add-zsh-hook precmd _poddo_prompt
+add-zsh-hook precmd _podly_prompt
 
-# History: kept practically without limit. Projects save it on the host (poddo sets HISTFILE).
+# History: kept practically without limit. Projects save it on the host (podly sets HISTFILE).
 HISTSIZE=1000000
 SAVEHIST=10000000
 setopt incappendhistory     # write each command at once, not when the shell exits
@@ -37,7 +37,7 @@ autoload -Uz bashcompinit && bashcompinit
 autoload -U select-word-style
 select-word-style bash
 
-# nano, unless EDITOR or VISUAL is set, e.g. EDITOR=nvim in ~/.config/poddo/env.
+# nano, unless EDITOR or VISUAL is set, e.g. EDITOR=nvim in ~/.config/podly/env.txt.
 export EDITOR="${EDITOR:-${VISUAL:-nano}}"
 export VISUAL="${VISUAL:-$EDITOR}"
 
@@ -47,6 +47,14 @@ source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
 bindkey -e
 bindkey '^U' backward-kill-line
 bindkey '\e[3~' delete-char
+# Alt+arrows and Ctrl+arrows. Some keyboards map Option to Ctrl for word movement.
+bindkey '\e[1;3D' backward-word
+bindkey '\e[1;3C' forward-word
+bindkey '\e[1;5D' backward-word
+bindkey '\e[1;5C' forward-word
+# Alt+Backspace can send Escape followed by DEL or BS. Keep plain BS for character deletion.
+bindkey '^[^?' backward-kill-word
+bindkey '^[^H' backward-kill-word
 
 unalias run-help 2>/dev/null
 autoload -Uz run-help
