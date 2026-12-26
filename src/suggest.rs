@@ -134,6 +134,8 @@ pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<St
     Some(format!("{problem}{usage}\nSee `podly db COMMAND --help`"))
 }
 
+// Elsewhere there are no worker and cluster commands to suggest.
+#[cfg(target_os = "linux")]
 #[test]
 fn wrong_commands_lead_to_the_right_ones() {
     use clap::Parser;
