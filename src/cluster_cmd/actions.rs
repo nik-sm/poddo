@@ -10,9 +10,8 @@ use serde::Serialize;
 
 use super::{Owner, task_argument};
 use crate::{
-    mailbox::{CancelOutcome, Mailbox, effective_node_state, heartbeat_age_sec, inputs::again, validate_id},
+    mailbox::{CancelOutcome, LEFTOVERS, Mailbox, effective_node_state, heartbeat_age_sec, inputs::again, validate_id},
     output::{confirm, error, hint, notice, plain, print_json},
-    worker::LEFTOVERS,
 };
 
 #[derive(Serialize)]

@@ -19,7 +19,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-pub(crate) use leftovers::DIR as LEFTOVERS;
 
 use crate::{
     mailbox::{

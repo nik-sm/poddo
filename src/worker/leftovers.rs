@@ -11,9 +11,8 @@ use std::{
 
 use walkdir::WalkDir;
 
-use crate::mailbox::Mailbox;
+use crate::mailbox::{LEFTOVERS, Mailbox};
 
-pub(crate) const DIR: &str = "lost-and-found";
 const LOGS: &str = ".logs-";
 
 fn move_to(found: &Path, id: &str, work: &Path) -> io::Result<PathBuf> {
@@ -30,7 +29,7 @@ fn move_to(found: &Path, id: &str, work: &Path) -> io::Result<PathBuf> {
 
 /// Returns where the folder is now. That is the old place if moving failed.
 pub(super) fn keep(scratch: &Path, id: &str, work: &Path) -> PathBuf {
-    move_to(&scratch.join(DIR), id, work).unwrap_or_else(|e| {
+    move_to(&scratch.join(LEFTOVERS), id, work).unwrap_or_else(|e| {
         eprintln!("podly worker: cannot move the folder of {id}: {e}");
         work.to_owned()
     })
@@ -41,7 +40,7 @@ pub(super) fn keep(scratch: &Path, id: &str, work: &Path) -> PathBuf {
 /// holding the lock of the scratch folder, before any job starts.
 pub(super) fn adopt(scratch: &Path) {
     let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().collect::<Vec<_>>();
-    let found = scratch.join(DIR);
+    let found = scratch.join(LEFTOVERS);
     for worker in list(&scratch.join("work")) {
         for job in list(&worker.path()) {
             if let Some(id) = job.file_name().to_str() {
@@ -93,7 +92,7 @@ impl Sweeper {
             return;
         }
         self.last = Some(Instant::now());
-        let (mailbox, found, known) = (mailbox.clone(), scratch.join(DIR), self.sizes.clone());
+        let (mailbox, found, known) = (mailbox.clone(), scratch.join(LEFTOVERS), self.sizes.clone());
         self.running = std::thread::Builder::new().spawn(move || sweep(&mailbox, &found, &known)).ok();
     }
 }

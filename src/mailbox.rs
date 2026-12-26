@@ -15,6 +15,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const DEFAULT_STALE_SEC: i64 = 90;
+/// Folder in the scratch space of a worker for jobs whose outputs were not copied.
+pub(crate) const LEFTOVERS: &str = "lost-and-found";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -835,7 +837,7 @@ impl Mailbox {
             r.error = Some("the worker died. The script may have run partly".into());
             // The next worker there puts it in this place.
             if t.authorized && !self.cleanup_requested(id) {
-                r.local_artifacts_dir = Some(format!("/podly-scratch/{}/{id}", crate::worker::LEFTOVERS));
+                r.local_artifacts_dir = Some(format!("/podly-scratch/{}/{id}", LEFTOVERS));
             }
         } else {
             r.error = Some("canceled while queued".into());
