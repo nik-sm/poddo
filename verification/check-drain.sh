@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Drain a real rootless worker. Needs PODLY_BIN and cached worker images.
+# Drain a real rootless worker. Needs the cached base image.
 set -euo pipefail
-bin=${PODLY_BIN:?Set PODLY_BIN to the absolute path of the podly binary to test}
+bin=${PODLY_BIN:-"$PWD/target/debug/podly"}
 work=$(mktemp -d)
 node="drain-${work##*.}"
 export PODLY_MAILBOX="$work/mailbox" PODLY_CONFIG_DIR="$work/config" PODLY_STATE_DIR="$work/state"
