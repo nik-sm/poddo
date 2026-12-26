@@ -16,6 +16,11 @@ jobs:
     permissions:
       contents: read
 
+  models:
+    uses: ./.github/workflows/models.yml
+    permissions:
+      contents: read
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -70,7 +75,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [checks, build]
+    needs: [checks, models, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

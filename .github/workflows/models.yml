@@ -1,0 +1,46 @@
+name: Models
+
+# Only when the models or the traces they check change, and before each release.
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/models.yml
+      - verification/check.sh
+      - verification/*/*.sh
+      - verification/*/*.tla
+      - tests/runtime/trace.jsonl
+      - tests/scheduler/trace.jsonl
+  pull_request:
+    paths:
+      - .github/workflows/models.yml
+      - verification/check.sh
+      - verification/*/*.sh
+      - verification/*/*.tla
+      - tests/runtime/trace.jsonl
+      - tests/scheduler/trace.jsonl
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: models-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tlc:
+    name: TLC model checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check all models
+        shell: bash
+        run: timeout 780 ./verification/check.sh 2>&1 | tee tlc.log
+      - name: Keep the log with any counterexample
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlc-traces
+          path: tlc.log
